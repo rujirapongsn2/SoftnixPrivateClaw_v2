@@ -275,6 +275,12 @@ function answerInfoLines(info: AnswerInfo, models: ModelOption[], t: (key: strin
 // The picker value that asks the server to choose a model per message.
 const AUTO_MODEL = "auto";
 
+// The server sends `info: {}` on a completion with no model call behind it (a
+// stopped turn), and the footer would crash formatting its missing numbers.
+function answerInfo(info: AnswerInfo | undefined): AnswerInfo | undefined {
+  return info && typeof info.input_tokens === "number" && typeof info.output_tokens === "number" ? info : undefined;
+}
+
 function toTranscriptMessage(m: StoredMessage): TranscriptItem {
   return {
     kind: "message",
@@ -283,7 +289,7 @@ function toTranscriptMessage(m: StoredMessage): TranscriptItem {
     artifacts: m.meta?.artifacts,
     archived: m.meta?.archived,
     visionModel: m.meta?.vision_model,
-    info: m.meta?.info,
+    info: answerInfo(m.meta?.info),
   };
 }
 
@@ -617,6 +623,9 @@ export function Chat({
   // Whether the composer holds text: while a turn runs, an empty composer
   // offers Stop and a filled one sends a message that replaces the turn.
   const [hasDraft, setHasDraft] = useState(false);
+  // A turn the server has started for this session. `busy` alone also covers a
+  // message still waiting to be sent, which is not something to stop or replace.
+  const [turnActive, setTurnActive] = useState(false);
   // Read when sending: only a turn the Stop button could stop is replaced.
   const canStopRef = useRef(false);
   // The bubble of a message that replaced a running turn. The stopped turn's
@@ -646,6 +655,7 @@ export function Chat({
     // evaluate an as-yet-undeclared const at this point in the render.
     stopSpeaking();
     reasoning.reset();
+    setTurnActive(false);
     setItems([]);
     setStreaming("");
     setError("");
@@ -742,6 +752,7 @@ export function Chat({
           break;
         case "turn_started":
           setBusy(true);
+          setTurnActive(true);
           setStreaming("");
           reasoning.reset();
           interruptBubbleRef.current = null;
@@ -872,6 +883,7 @@ export function Chat({
           break;
         }
         case "session_state_snapshot": {
+          setTurnActive(Boolean(event.running));
           const activeJobs = event.artifact_jobs ?? [];
           const latest = activeJobs[activeJobs.length - 1];
           setArtifactJob(latest ? {
@@ -953,6 +965,7 @@ export function Chat({
           break;
         case "turn_completed":
           setBusy(false);
+          setTurnActive(false);
           setStreaming("");
           sawCompletionRef.current = true;
           {
@@ -967,7 +980,7 @@ export function Chat({
                 content: event.content!,
                 artifacts: event.artifacts,
                 visionModel: event.vision_model,
-                info: event.info,
+                info: answerInfo(event.info),
               };
               const at = replacedBy ? settled.indexOf(replacedBy) : -1;
               return at < 0 ? [...settled, reply] : [...settled.slice(0, at), reply, ...settled.slice(at)];
@@ -977,6 +990,7 @@ export function Chat({
           break;
         case "turn_error":
           setBusy(false);
+          setTurnActive(false);
           setStreaming("");
           sawCompletionRef.current = true;
           setItems((prev) => settleRunningCalls(prev, "error"));
@@ -1897,7 +1911,7 @@ export function Chat({
   // A background file job keeps `busy` up too, but it has its own cancel
   // button and a chat stop would not reach it.
   const artifactJobActive = !!artifactJob && !["completed", "cancelled", "failed", "limit_reached"].includes(artifactJob.status);
-  const canStop = busy && !imageMode && !artifactJobActive;
+  const canStop = busy && turnActive && !imageMode && !artifactJobActive;
   canStopRef.current = canStop;
 
   // Flatten every tool-call group (in order) into the execution timeline.
