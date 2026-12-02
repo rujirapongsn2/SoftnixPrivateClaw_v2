@@ -9,6 +9,8 @@ sandbox is disabled.
 import asyncio
 import os
 import shlex
+import signal
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -98,13 +100,19 @@ class SandboxResult:
         return "\n".join(parts)
 
 
+_KILL_TIMEOUT_SECONDS = 10
+
+
 class EphemeralSandbox:
     def __init__(self, settings: SandboxSettings):
         self.settings = settings
 
     async def run(self, command: str, workspace: Path) -> SandboxResult:
-        if self.settings.enabled:
-            argv = self._docker_argv(command, workspace)
+        # Named so a stop or timeout can kill the container itself: killing the
+        # `docker run` client leaves the container running against the workspace.
+        container = f"claw-sbx-{uuid.uuid4().hex[:16]}" if self.settings.enabled else None
+        if container:
+            argv = self._docker_argv(command, workspace, container)
         else:
             argv = ["/bin/sh", "-lc", command]
 
@@ -114,6 +122,8 @@ class EphemeralSandbox:
                 cwd=None if self.settings.enabled else str(workspace),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # Its own process group, so the whole tree can be killed, not just the shell.
+                start_new_session=container is None,
             )
         except OSError as exc:
             return SandboxResult(-1, "", str(exc), infrastructure_error=True)
@@ -124,12 +134,12 @@ class EphemeralSandbox:
             )
         except asyncio.TimeoutError:
             timed_out = True
-            proc.kill()
+            await self._terminate(proc, container)
             stdout_b, stderr_b = await proc.communicate()
             logger.warning("Sandbox command timed out after {}s", self.settings.timeout_seconds)
         except asyncio.CancelledError:
             if proc.returncode is None:
-                proc.kill()
+                await self._terminate(proc, container)
             await proc.communicate()
             raise
 
@@ -141,10 +151,36 @@ class EphemeralSandbox:
             infrastructure_error=self.settings.enabled and proc.returncode == 125,
         )
 
-    def _docker_argv(self, command: str, workspace: Path) -> list[str]:
+    async def _terminate(self, proc: asyncio.subprocess.Process, container: str | None) -> None:
+        if container:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "docker", "kill", container,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(killer.wait(), timeout=_KILL_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
+                    killer.kill()
+                    logger.warning("docker kill {} did not finish in time", container)
+            except OSError as exc:
+                logger.warning("Could not kill sandbox container {}: {}", container, exc)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+    def _docker_argv(self, command: str, workspace: Path, container: str | None = None) -> list[str]:
         s = self.settings
         return [
             "docker", "run", "--rm", "--pull=never",
+            *(["--name", container] if container else []),
             "--network", s.network,
             "--cpus", str(s.cpu_limit),
             "--memory", s.memory_limit,

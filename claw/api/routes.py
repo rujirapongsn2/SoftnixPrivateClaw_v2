@@ -1199,6 +1199,11 @@ async def chat_ws(websocket: WebSocket, session_id: str) -> None:
                     if request_id:
                         state.runtime.resolve_confirmation(request_id, bool(payload.get("approved")))
                     continue
+                if payload.get("type") == "stop_turn":
+                    # Not awaited: the turn reports its own end, and this socket
+                    # must keep reading (a confirmation answer, the next message).
+                    await state.runtime.stop_turns(session_id, wait=False)
+                    continue
                 if payload.get("type") == "cancel_artifact_job":
                     job_id = str(payload.get("job_id") or "")
                     if job_id:
@@ -1233,6 +1238,9 @@ async def chat_ws(websocket: WebSocket, session_id: str) -> None:
                     )["language"]
                 except Exception:
                     turn_locale = user.ui_language or user.locale
+                # A message sent while a turn runs replaces it: the user changed their mind.
+                if payload.get("interrupt"):
+                    await state.runtime.stop_turns(session_id)
                 turn = asyncio.create_task(
                     state.runtime.handle_message(
                         user_id=user.id,

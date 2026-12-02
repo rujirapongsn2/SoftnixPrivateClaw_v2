@@ -24,10 +24,11 @@ class EphemeralSandbox(SharedSandbox):
         from sbot.sandbox.projects import ProjectEnvironments
         self.projects = ProjectEnvironments(settings)
 
-    def _docker_argv(self, command: str, workspace: Path) -> list[str]:
+    def _docker_argv(self, command: str, workspace: Path, container: str | None = None) -> list[str]:
         s = self.settings
         return [
             "docker", "run", "--rm", "--pull=never",
+            *(["--name", container] if container else []),
             "--network", s.network,
             "--cpus", str(s.cpu_limit),
             "--memory", s.memory_limit,

@@ -116,6 +116,12 @@ _MESSAGES: dict[str, dict[str, str]] = {
     # The turn ran past its wall-clock budget. Distinct from error.max_iterations:
     # the step count may be nowhere near its limit, so telling the user to use
     # fewer steps would be misleading — what ran out was time.
+    # The user pressed stop (or sent a new message) mid-turn. Stored as the
+    # assistant's reply so the next turn knows this request was dropped.
+    "turn.stopped": {
+        "en": "Stopped at your request before finishing.",
+        "th": "หยุดตามที่คุณสั่ง ก่อนทำงานนี้เสร็จ",
+    },
     "error.turn_timeout": {
         "en": "This is taking too long, so I stopped before finishing. Try a smaller task, or ask me to continue.",
         "th": "งานนี้ใช้เวลานานเกินกำหนด จึงหยุดก่อนทำเสร็จ ลองแบ่งงานให้เล็กลง หรือสั่งให้ทำต่อได้",
