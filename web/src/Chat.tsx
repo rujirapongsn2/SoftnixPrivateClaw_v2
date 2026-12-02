@@ -614,6 +614,14 @@ export function Chat({
   // `busy` read from inside the per-session effect, whose closures are bound
   // once per session and would otherwise see it as it was at bind time.
   const busyRef = useRef(false);
+  // Whether the composer holds text: while a turn runs, an empty composer
+  // offers Stop and a filled one sends a message that replaces the turn.
+  const [hasDraft, setHasDraft] = useState(false);
+  // Read when sending: only a turn the Stop button could stop is replaced.
+  const canStopRef = useRef(false);
+  // The bubble of a message that replaced a running turn. The stopped turn's
+  // note arrives after it but belongs before it, as it is stored.
+  const interruptBubbleRef = useRef<TranscriptItem | null>(null);
   useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
@@ -736,6 +744,7 @@ export function Chat({
           setBusy(true);
           setStreaming("");
           reasoning.reset();
+          interruptBubbleRef.current = null;
           sawCompletionRef.current = false;
           onActivity?.();
           break;
@@ -946,21 +955,24 @@ export function Chat({
           setBusy(false);
           setStreaming("");
           sawCompletionRef.current = true;
-          setItems((prev) => {
-            const settled = settleRunningCalls(prev, "complete");
-            if (!event.content) return settled;
-            return [
-              ...settled,
-              {
+          {
+            const replacedBy = interruptBubbleRef.current;
+            interruptBubbleRef.current = null;
+            setItems((prev) => {
+              const settled = settleRunningCalls(prev, "complete");
+              if (!event.content) return settled;
+              const reply: TranscriptItem = {
                 kind: "message",
                 role: "assistant",
                 content: event.content!,
                 artifacts: event.artifacts,
                 visionModel: event.vision_model,
                 info: event.info,
-              },
-            ];
-          });
+              };
+              const at = replacedBy ? settled.indexOf(replacedBy) : -1;
+              return at < 0 ? [...settled, reply] : [...settled.slice(0, at), reply, ...settled.slice(at)];
+            });
+          }
           onActivity?.();
           break;
         case "turn_error":
@@ -1450,14 +1462,23 @@ export function Chat({
           attachments: atts.map((a) => a.path),
           model: (modelOverride ?? model) || undefined,
           permission_mode: permission,
+          interrupt: canStopRef.current || undefined,
         }),
       );
       const shown = atts.length ? `${content}${content ? "\n" : ""}📎 ${atts.map((a) => a.name).join(", ")}` : content;
-      setItems((prev) => [...prev, { kind: "message", role: "user", content: shown }]);
+      const bubble: TranscriptItem = { kind: "message", role: "user", content: shown };
+      interruptBubbleRef.current = canStopRef.current ? bubble : null;
+      setItems((prev) => [...prev, bubble]);
       setError("");
     },
     [onFirstMessage, model, permission],
   );
+
+  const stopTurn = useCallback(() => {
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({ type: "stop_turn" }));
+    }
+  }, []);
 
   // Answer a pending Ask-mode confirmation card and optimistically settle it.
   const sendDecision = useCallback((requestId: string, approved: boolean) => {
@@ -1873,6 +1894,11 @@ export function Chat({
   );
 
   const isEmpty = items.length === 0 && !streaming && !busy && !imageBusy;
+  // A background file job keeps `busy` up too, but it has its own cancel
+  // button and a chat stop would not reach it.
+  const artifactJobActive = !!artifactJob && !["completed", "cancelled", "failed", "limit_reached"].includes(artifactJob.status);
+  const canStop = busy && !imageMode && !artifactJobActive;
+  canStopRef.current = canStop;
 
   // Flatten every tool-call group (in order) into the execution timeline.
   const execSteps = items.flatMap((it) => (it.kind === "tools" ? it.calls : []));
@@ -1929,7 +1955,7 @@ export function Chat({
               return true;
             }} />
             {error && <ErrorText>{error}</ErrorText>}
-            {artifactJob && !["completed", "cancelled", "failed", "limit_reached"].includes(artifactJob.status) && (
+            {artifactJobActive && (
               <div className="claw-artifact-job" role="status" aria-live="polite">
                 <div className="claw-artifact-job-copy">
                   <Text weight="semibold">{t("chat.artifactJob.title")}</Text>
@@ -1979,7 +2005,15 @@ export function Chat({
             <ChatComposer
               onSubmit={imageMode ? (value) => void generateImage(value) : send}
               value={imageMode ? imagePrompt : undefined}
-              onChange={imageMode ? setImagePrompt : undefined}
+              onChange={imageMode ? setImagePrompt : (v) => setHasDraft(v.trim().length > 0)}
+              isStopShown={canStop && !hasDraft && attachments.length === 0}
+              onStop={stopTurn}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && canStop && !e.defaultPrevented) {
+                  e.preventDefault();
+                  stopTurn();
+                }
+              }}
               placeholder={
                 imageMode
                   ? t("chat.composer.imagePlaceholder")

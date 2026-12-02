@@ -11,6 +11,9 @@ import platform
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,6 +113,27 @@ _FALLBACK_ARTIFACTS_SHOWN = 8
 # How long an "ask"-mode tool waits for the user's approve/deny before it is
 # auto-declined, so a turn can never hang forever on an unanswered card.
 _CONFIRM_TIMEOUT_SECONDS = 600
+# How long a stop waits for the stopped turn to release the session before the
+# next message is let in anyway.
+_STOP_GRACE_SECONDS = 10.0
+
+
+@dataclass(slots=True)
+class _TurnProgress:
+    """How far the current turn got, read when the user stops it."""
+
+    turn_id: str = ""
+    # Set before the user message is written, so a stop during the write still
+    # checks the transcript for it.
+    user_persisting: bool = False
+    # What a stop bills: the model the turn was routed to, and whether it counts
+    # against the plan (a private model does not).
+    model: str = ""
+    count_plan_turn: bool = True
+    noted: bool = False
+
+
+_turn_progress: ContextVar[_TurnProgress | None] = ContextVar("claw_turn_progress", default=None)
 
 _ARTIFACT_ACTION_RE = re.compile(
     r"(?:\b(?:create|build|generate|export|write|make|produce|save|convert|deliver|send)\b|"
@@ -790,6 +814,9 @@ class AgentRuntime:
         # holds the future; the WS handler resolves it when the user answers.
         self._confirmations: dict[str, dict] = {}
         self._artifact_tasks: dict[str, asyncio.Task] = {}
+        # session_id -> web chat turns the user can stop, and the ones they did.
+        self._turn_tasks: dict[str, set[asyncio.Task]] = {}
+        self._stop_requested: set[asyncio.Task] = set()
 
     async def _artifact_job_budget(self) -> dict:
         """The Background job policy budget a new artifact job runs under."""
@@ -913,9 +940,83 @@ class AgentRuntime:
                 ToolConfirmResolved(turn_id=turn_id, request_id=request_id, approved=False),
             )
             logger.info("Confirmation {} timed out — auto-declined", request_id)
+        except asyncio.CancelledError:
+            # The turn was stopped while the card was up; don't leave it asking.
+            self.bus.publish(
+                session_id,
+                ToolConfirmResolved(turn_id=turn_id, request_id=request_id, approved=False),
+            )
+            raise
         finally:
             self._confirmations.pop(request_id, None)
         return approved
+
+    async def stop_turns(self, session_id: str, *, wait: bool = True) -> int:
+        """Stop every web chat turn of the session, running or queued. With
+        `wait`, return only once each has recorded that it was stopped, so a
+        message sent next is stored after that note. Returns how many were stopped."""
+        tasks = [task for task in self._turn_tasks.get(session_id, ()) if not task.done()]
+        for task in tasks:
+            # A second stop must not cut short the first one's note.
+            if task not in self._stop_requested:
+                self._stop_requested.add(task)
+                task.cancel()
+        if tasks and wait:
+            _, pending = await asyncio.wait(tasks, timeout=_STOP_GRACE_SECONDS)
+            if pending:
+                logger.warning("{} stopped turn(s) of session {} still finishing", len(pending), session_id)
+        return len(tasks)
+
+    def _forget_stoppable(self, session_id: str, task: asyncio.Task) -> None:
+        session_tasks = self._turn_tasks.get(session_id)
+        if session_tasks is not None:
+            session_tasks.discard(task)
+            if not session_tasks:
+                del self._turn_tasks[session_id]
+
+    @asynccontextmanager
+    async def _turn_lock(self, session_id: str, locale: str):
+        """The session lock, plus: a turn the user stops writes its note before
+        letting go, so no other turn can land between the request and the note."""
+        async with self._session_lock(session_id):
+            try:
+                yield
+            except asyncio.CancelledError:
+                progress = _turn_progress.get()
+                if progress is not None and asyncio.current_task() in self._stop_requested:
+                    progress.noted = await self._note_stop(session_id, locale, progress)
+                raise
+
+    async def _note_stop(self, session_id: str, locale: str, progress: _TurnProgress) -> bool:
+        # The transcript, not a flag, says whether the request is still
+        # unanswered: a cancel can land after a write commits but before the
+        # code after it runs. The note keeps roles alternating and tells the
+        # model on the next turn that this request was dropped.
+        if not progress.user_persisting:
+            return False
+        try:
+            last = await self.messages.recent(session_id, limit=1)
+            if not last or last[-1]["role"] != "user":
+                return False
+            await self.messages.append(session_id, [{"role": "assistant", "content": t("turn.stopped", locale)}])
+            return True
+        except SQLAlchemyError:
+            logger.warning("Could not record the stop of a turn in session {}", session_id)
+            return False
+
+    def _finish_stopped_turn(self, user_id: str, session_id: str, locale: str, progress: _TurnProgress) -> str:
+        text = t("turn.stopped", locale)
+        if self.usage is not None and progress.model:
+            # Tokens already spent on a stopped turn are not known here, but the
+            # turn still counts, or stopping just before the end would dodge the plan.
+            self._spawn_background(
+                self.usage.record(user_id, session_id, progress.model, {}, count_plan_turn=progress.count_plan_turn)
+            )
+        self.bus.publish(
+            session_id,
+            TurnCompleted(turn_id=progress.turn_id or uuid.uuid4().hex[:12], content=text if progress.noted else ""),
+        )
+        return text
 
     def resolve_confirmation(self, request_id: str, approved: bool) -> bool:
         """Answer a pending confirmation from the user's decision. Returns True if it existed."""
@@ -1157,6 +1258,13 @@ class AgentRuntime:
         promoted_jobs: list[str] = []
         self._inflight += 1
         self._active_turns[session_id] = self._active_turns.get(session_id, 0) + 1
+        progress = _TurnProgress()
+        progress_token = _turn_progress.set(progress)
+        task = asyncio.current_task()
+        # Background (artifact) jobs have their own cancel and are not stoppable here.
+        stoppable = task is not None and channel == "web" and artifact_job_id is None
+        if stoppable:
+            self._turn_tasks.setdefault(session_id, set()).add(task)
         try:
             if artifact_job is not None and artifact_job_id is not None:
                 current = asyncio.current_task()
@@ -1189,6 +1297,9 @@ class AgentRuntime:
             self.bus.publish(session_id, TurnCompleted(turn_id=signal.turn_id, content=''))
             return None
         except asyncio.CancelledError:
+            if task is not None and task in self._stop_requested:
+                task.uncancel()
+                return self._finish_stopped_turn(user_id, session_id, locale, progress)
             artifact_job_id = artifact_job_id or (promoted_jobs[0] if promoted_jobs else None)
             if artifact_job_id and self.artifact_jobs is not None:
                 latest = await self.artifact_jobs.get(artifact_job_id)
@@ -1199,6 +1310,10 @@ class AgentRuntime:
                 return t("artifact.cancelled", locale)
             raise
         finally:
+            _turn_progress.reset(progress_token)
+            if stoppable:
+                self._stop_requested.discard(task)
+                self._forget_stoppable(session_id, task)
             foreground = foreground_accounting.get()
             foreground_accounting.reset(accounting_token)
             if foreground is not None:
@@ -1320,6 +1435,9 @@ class AgentRuntime:
         Returns the final assistant content (for non-streaming callers/tests).
         """
         turn_id = str(artifact_job.get("turn_id")) if artifact_job else uuid.uuid4().hex[:12]
+        progress = _turn_progress.get()
+        if progress is not None:
+            progress.turn_id = turn_id
         # Wall clock from receipt, so the answer footer shows the wait the user
         # actually felt (guardrail check and queueing included), not just LLM time.
         turn_started = time.monotonic()
@@ -1389,7 +1507,7 @@ class AgentRuntime:
                     route_task.cancel()
                 return stopped
 
-        async with self._session_lock(session_id):
+        async with self._turn_lock(session_id, locale):
             if not announced:
                 self.bus.publish(session_id, TurnStarted(turn_id=turn_id))
             try:
@@ -1767,6 +1885,8 @@ class AgentRuntime:
                 # it raises would otherwise take the user's message down with it.
                 user_seq = 0
                 if not recovering_job:
+                    if progress is not None:
+                        progress.user_persisting = True
                     try:
                         user_seq = await self.messages.append(
                             session_id, [{"role": "user", "content": stored_content}]
@@ -1871,6 +1991,9 @@ class AgentRuntime:
                             media=list(media or []), model=model, permission_mode=permission_mode,
                             session_id=session_id)
                     model_used = effective_model or self.settings.llm.model
+                    if progress is not None:
+                        progress.model = model_used
+                        progress.count_plan_turn = not uses_private_model
                     artifact_limit_reached = False
                     # Set when an automatic continuation stops because the last run
                     # made no progress; appended to the reply so the user sees why.
@@ -2180,8 +2303,10 @@ class AgentRuntime:
                                     promoted_jobs.append(str(artifact_job["id"]))
                                 current = asyncio.current_task()
                                 if current is not None:
-                                    # Lets the job card's cancel button stop this task.
+                                    # Lets the job card's cancel button stop this task;
+                                    # a chat stop or a new message no longer does.
                                     self._artifact_tasks[str(artifact_job["id"])] = current
+                                    self._forget_stoppable(session_id, current)
                                 logger.info(
                                     "Turn {} promoted to background job {} (files={} new_results={})",
                                     turn_id, artifact_job["id"], len(resume_written), len(signatures),
