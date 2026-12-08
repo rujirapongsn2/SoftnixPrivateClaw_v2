@@ -5195,6 +5195,10 @@ a.claw-preview-action { text-decoration: none; }
 .claw-files-found { display: inline-block; margin-right: .4rem; padding: 0 .4rem; border-radius: 999px; background: #7c3aed1f; font-weight: 600; }
 .claw-files-indexing { opacity: .7; font-size: .85rem; }
 .claw-files-more { display: flex; justify-content: center; padding: 1rem 0; }
+.claw-files-loading { display: flex; align-items: center; justify-content: center; gap: .5rem; padding: 2rem 0; opacity: .75; }
+.claw-files-loading svg { animation: claw-spin 0.9s linear infinite; }
+:is(.claw-files-grid, .claw-files-list)[aria-busy="true"] { opacity: .5; transition: opacity .15s; }
+@media (prefers-reduced-motion: reduce) { .claw-files-loading svg { animation-duration: 2.5s; } }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .claw-files-thumb { background: #ffffff12; }
 }
