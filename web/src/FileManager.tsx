@@ -1,4 +1,4 @@
-import { File, FileCode, FileSpreadsheet, FileText, Film, Image, LayoutDashboard, LayoutGrid, List, Presentation, Search } from 'lucide-react';
+import { File, FileCode, FileSpreadsheet, FileText, Film, Image, LayoutDashboard, LayoutGrid, List, Loader2, Presentation, Search } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getToken } from './api';
 import { useT } from './branding';
@@ -99,6 +99,8 @@ export function FileManager({ mode, onClose }: { mode: 'privateclaw' | 'sbot'; o
   const [zone, setZone] = useState<'' | Zone>('');
   const [view, setView] = useState<View>(savedView);
   const [loadingMore, setLoadingMore] = useState(false);
+  // True while the newest first-page listing is in flight (the first one walks the disk and can take seconds).
+  const [loading, setLoading] = useState(true);
   const fresh = useRef(true);
   // Close only when the press and the release both land on the backdrop, so
   // dragging a text selection out of the dialog does not dismiss it.
@@ -133,14 +135,22 @@ export function FileManager({ mode, onClose }: { mode: 'privateclaw' | 'sbot'; o
   }
   async function refresh() {
     const current = ++generation.current;
-    const [live, deleted] = await Promise.all([
-      request(listUrl(0)).then(r => r.json() as Promise<FilePage>),
-      request(`/trash?limit=${TRASH_LIMIT}`).then(r => r.json() as Promise<TrashListing>),
-    ]);
-    if (current !== generation.current) return;
-    const { files: first, ...rest } = live;
-    shownGeneration.current = current;
-    setFiles(first); setPage(rest); setTrash(deleted);
+    setLoading(true);
+    try {
+      const [live, deleted] = await Promise.all([
+        request(listUrl(0)).then(r => r.json() as Promise<FilePage>),
+        request(`/trash?limit=${TRASH_LIMIT}`).then(r => r.json() as Promise<TrashListing>),
+      ]);
+      if (current !== generation.current) return;
+      const { files: first, ...rest } = live;
+      shownGeneration.current = current;
+      setFiles(first); setPage(rest); setTrash(deleted);
+    } catch (e) {
+      // A superseded request's failure must not put an error over newer results.
+      if (current === generation.current) throw e;
+    } finally {
+      if (current === generation.current) setLoading(false);
+    }
   }
   useEffect(() => {
     const timer = setTimeout(() => setSearch(query), SEARCH_DELAY_MS);
@@ -231,8 +241,8 @@ export function FileManager({ mode, onClose }: { mode: 'privateclaw' | 'sbot'; o
       <header><h2 id="files-title">{t('files.title')}</h2><button autoFocus onClick={onClose}>{t('files.close')}</button></header>
       <p>{t('files.intro')}</p>
       <nav aria-label={t('files.views')}>
-        <button aria-pressed={tab === 'files'} onClick={() => setTab('files')}>{t('files.tabFiles', { count: String(page?.total ?? files.length) })}</button>
-        <button aria-pressed={tab === 'trash'} onClick={() => setTab('trash')}>{t('files.tabTrash', { count: String(trashTotal) })}</button>
+        <button aria-pressed={tab === 'files'} onClick={() => setTab('files')}>{t('files.tabFiles', { count: page ? String(page.total) : loading ? '…' : '–' })}</button>
+        <button aria-pressed={tab === 'trash'} onClick={() => setTab('trash')}>{t('files.tabTrash', { count: trash ? String(trashTotal) : loading ? '…' : '–' })}</button>
       </nav>
       {error && <p role="alert">{error}</p>}
       {tab === 'files' ? <>
@@ -275,8 +285,11 @@ export function FileManager({ mode, onClose }: { mode: 'privateclaw' | 'sbot'; o
         {search && page?.indexing && <p className="claw-files-indexing">{t('files.indexing')}</p>}
         {search && page?.content_capped && <p className="claw-files-indexing">{t('files.contentCapped')}</p>}
         {page?.truncated && <p>{t('files.truncated', { count: page.walk_limit.toLocaleString() })}</p>}
-        {page && !files.length && <p>{search || kind || period || zone ? t('files.noMatches') : t('files.empty')}</p>}
-        <div className={view === 'grid' ? 'claw-files-grid' : 'claw-files-list'}>
+        {loading && !files.length && <div className="claw-files-loading" role="status">
+          <Loader2 size={20} aria-hidden="true" /><span>{t('files.loading')}</span>
+        </div>}
+        {!loading && page && !files.length && <p>{search || kind || period || zone ? t('files.noMatches') : t('files.empty')}</p>}
+        <div className={view === 'grid' ? 'claw-files-grid' : 'claw-files-list'} aria-busy={loading}>
           {files.map(file => {
             const days = file.expires_at == null ? null : daysUntil(file.expires_at);
             const name = file.path.split('/').pop() || file.path;
@@ -315,9 +328,12 @@ export function FileManager({ mode, onClose }: { mode: 'privateclaw' | 'sbot'; o
           <button disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? t('files.loading') : t('files.loadMore')}</button>
         </div>}
       </> : <>
+        {!trash && loading && <div className="claw-files-loading" role="status">
+          <Loader2 size={20} aria-hidden="true" /><span>{t('files.loading')}</span>
+        </div>}
         {trash && <p>{t('files.trashIntro', { days: String(trash.retention_days) })}</p>}
         {trashTotal > trashed.length && <p>{t('files.trashTruncated', { shown: trashed.length.toLocaleString(), total: trashTotal.toLocaleString() })}</p>}
-        {!trashed.length && <p>{t('files.trashEmpty')}</p>}
+        {trash && !trashed.length && <p>{t('files.trashEmpty')}</p>}
         {trashed.map(file => <article key={file.id}>
           <span>{file.path}<small>
             {t('files.movedAt', { date: new Date(file.at * 1000).toLocaleDateString() })}
