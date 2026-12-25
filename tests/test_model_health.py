@@ -46,7 +46,7 @@ async def test_empty_probe_response_does_not_restore_auto_disabled_model(tmp_pat
     service = ModelHealthService(store, fake)
 
     assert await service.check_model(model.id)
-    assert [call[1]["max_tokens"] for call in fake.calls] == [8, 64]
+    assert [call[1]["max_tokens"] for call in fake.calls] == [8, 1024]
     assert (await store.list_models())[0].health_status == "warning"
     assert await service.check_model(model.id, force=True)
     current = (await store.list_models())[0]
@@ -58,6 +58,40 @@ async def test_empty_probe_response_does_not_restore_auto_disabled_model(tmp_pat
     current = (await store.list_models())[0]
     assert current.enabled is False
     assert current.health_auto_disabled is True
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_model_that_reasons_before_answering_is_healthy_and_restored(tmp_path):
+    """Reasoning counts towards max_tokens, so a small limit returns nothing."""
+
+    class ReasoningProvider(FakeProvider):
+        async def chat(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            if kwargs["max_tokens"] < 500:
+                return ChatResult(content=None, tool_calls=[], finish_reason="length")
+            return ChatResult(content="OK")
+
+    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{tmp_path}/health.db")
+    await init_db(engine)
+    store = LLMConfigStore(factory)
+    provider = await store.create_provider("vendor", "key", "https://example.test/v1", auto_disable_models=True)
+    model = await store.create_model(provider.id, "openai/demo", "Demo")
+    service = ModelHealthService(store, ReasoningProvider())
+
+    assert await service.check_model(model.id)
+    current = (await store.list_models())[0]
+    assert (current.health_status, current.enabled) == ("healthy", True)
+
+    # A model the old limit had already switched off comes back by itself.
+    async with factory() as db:
+        await db.execute(update(LLMModel).values(
+            enabled=False, health_auto_disabled=True, health_status="quarantined"))
+        await db.commit()
+    assert await service.check_model(model.id, force=True)
+    assert await service.check_model(model.id, force=True)
+    current = (await store.list_models())[0]
+    assert (current.health_status, current.enabled, current.health_auto_disabled) == ("healthy", True, False)
     await engine.dispose()
 
 
