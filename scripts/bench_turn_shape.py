@@ -2,24 +2,31 @@
 
 Runs a fixed prompt set through the real AgentRuntime against the real LLM and
 prints each turn's shape (iterations, tool calls, time-to-first-token, wall
-time, tokens). Prompts are split into two groups that must move in opposite
-directions when we tune tool-usage policy:
+time, and where that time went). Prompts are split into groups that must move in
+different directions when we tune tool-usage policy:
 
   knowledge — answerable from the model's own knowledge; tool calls here are
               pure latency and the number we want to drive toward zero.
   agentic   — genuinely needs tools; a drop here is a regression, not a win.
+  research  — several web lookups and a written summary; the slowest common job.
+              Fewer rounds is a win only if the answer is still good, so --out
+              keeps the answers for a side-by-side read.
 
 Storage is a throwaway SQLite file and a throwaway workspace, so a run never
 touches the real database. Write a run to JSON with --out and compare before
 and after a change:
 
-    uv run python scripts/bench_turn_shape.py --out /tmp/before.json
-    uv run python scripts/bench_turn_shape.py --out /tmp/after.json --compare /tmp/before.json
+    uv run python scripts/bench_turn_shape.py --repeat 5 --out /tmp/before.json
+    uv run python scripts/bench_turn_shape.py --repeat 5 --out /tmp/after.json --compare /tmp/before.json
+
+One run per prompt is a ballpark: live model latency varies too much between
+runs to compare two versions with fewer than five.
 """
 
 import argparse
 import asyncio
 import json
+import statistics
 import tempfile
 from pathlib import Path
 
@@ -45,10 +52,18 @@ PROMPTS: tuple[tuple[str, str], ...] = (
     ("knowledge", "ร่างอีเมลแจ้งลูกค้าเรื่องการปรับราคาแพ็กเกจขึ้น 10%"),
     ("agentic", "สร้างไฟล์ report.md ในเวิร์กสเปซ เขียนสรุปสั้นๆ ว่าไฟล์นี้ใช้ทดสอบอะไร"),
     ("agentic", "มีไฟล์อะไรอยู่ในเวิร์กสเปซของฉันบ้าง"),
+    ("research", "สรุปข่าว AI ที่สำคัญของสัปดาห์นี้ 5 ข่าว พร้อมลิงก์อ้างอิง สั้นกระชับ"),
+    ("research", "เปรียบเทียบราคาทองคำ น้ำมัน WTI และค่าเงินบาทล่าสุด พร้อมบอกแหล่งข้อมูล"),
+)
+
+GROUPS = ("knowledge", "agentic", "research")
+METRICS = (
+    "iterations", "tool_calls", "ttft_ms", "duration_ms",
+    "setup_ms", "connector_sync_ms", "model_ms", "tool_ms",
 )
 
 
-async def _run(limit: int | None) -> list[dict]:
+async def _run(limit: int | None, groups: list[str], repeat: int) -> list[dict]:
     settings = Settings()
     tmp = Path(tempfile.mkdtemp(prefix="claw-bench-"))
     settings.workspaces_root = tmp / "workspaces"
@@ -83,7 +98,8 @@ async def _run(limit: int | None) -> list[dict]:
     user = await users.get_or_create_by_email("bench@local", signup_method="dev_token")
 
     rows: list[dict] = []
-    for group, prompt in PROMPTS[: limit or len(PROMPTS)]:
+    chosen = [(g, p) for g, p in PROMPTS if g in groups][: limit or len(PROMPTS)]
+    for group, prompt in chosen * repeat:
         # Fresh session per prompt: a shared one would let earlier turns' tool
         # results prime the model and understate the tool count we're measuring.
         session = await sessions.create(user.id, title=prompt[:40])
@@ -96,18 +112,19 @@ async def _run(limit: int | None) -> list[dict]:
 
         runtime.usage.record = _capture  # type: ignore[method-assign]
         try:
-            await runtime.handle_message(user.id, session.id, prompt, locale="th")
+            answer = await runtime.handle_message(user.id, session.id, prompt, locale="th")
             await runtime.drain()
         finally:
             runtime.usage.record = original  # type: ignore[method-assign]
 
-        row = {"group": group, "prompt": prompt, **outcome_holder}
+        row = {"group": group, "prompt": prompt, "answer": answer or "", **outcome_holder}
         rows.append(row)
         print(
             f"[{group:9}] iters={row.get('iterations', 0):2} "
             f"tools={row.get('tool_calls', 0):2} "
             f"ttft={row.get('ttft_ms', 0):6}ms "
-            f"total={row.get('duration_ms', 0):6}ms  {prompt[:48]}"
+            f"total={row.get('duration_ms', 0):6}ms "
+            f"model={row.get('model_ms', 0):6}ms tool={row.get('tool_ms', 0):6}ms  {prompt[:48]}"
         )
 
     await engine.dispose()
@@ -116,14 +133,12 @@ async def _run(limit: int | None) -> list[dict]:
 
 def _summarize(rows: list[dict]) -> dict[str, dict[str, float]]:
     out: dict[str, dict[str, float]] = {}
-    for group in ("knowledge", "agentic"):
+    for group in GROUPS:
         group_rows = [r for r in rows if r["group"] == group]
         if not group_rows:
             continue
-        n = len(group_rows)
         out[group] = {
-            key: round(sum(r.get(key, 0) for r in group_rows) / n, 1)
-            for key in ("iterations", "tool_calls", "ttft_ms", "duration_ms")
+            key: round(statistics.median(r.get(key, 0) for r in group_rows), 1) for key in METRICS
         }
     return out
 
@@ -133,12 +148,14 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="write this run's rows to a JSON file")
     parser.add_argument("--compare", type=Path, help="a previous --out file to diff against")
     parser.add_argument("--limit", type=int, help="only run the first N prompts")
+    parser.add_argument("--repeat", type=int, default=1, help="run every prompt this many times")
+    parser.add_argument("--group", action="append", choices=GROUPS, help="only this group (repeatable)")
     args = parser.parse_args()
 
-    rows = asyncio.run(_run(args.limit))
+    rows = asyncio.run(_run(args.limit, args.group or list(GROUPS), max(1, args.repeat)))
     summary = _summarize(rows)
 
-    print("\naverages per group")
+    print("\nmedians per group")
     for group, stats in summary.items():
         print(f"  {group:9} " + "  ".join(f"{k}={v}" for k, v in stats.items()))
 

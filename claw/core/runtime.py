@@ -35,7 +35,7 @@ from claw.core.context import (
     vision_note,
 )
 from claw.workspace.usage import is_cleanup_command
-from claw.core.turn_context import current_session_id, current_turn_deadline
+from claw.core.turn_context import TurnTimings, current_session_id, current_turn_deadline
 from claw.core.events import (
     ThinkingDeltaEvent,
     ToolConfirmRequest,
@@ -1441,6 +1441,7 @@ class AgentRuntime:
         # Wall clock from receipt, so the answer footer shows the wait the user
         # actually felt (guardrail check and queueing included), not just LLM time.
         turn_started = time.monotonic()
+        timings = TurnTimings.from_metrics((artifact_job or {}).get("metrics"))
 
         # Resolve the caller's usage-tier plan once (None = no plan / unlimited).
         # It governs the per-minute cap, the daily message quota, and the chat
@@ -1724,7 +1725,11 @@ class AgentRuntime:
                 # one of the gathered reads below can't leave it orphaned outside
                 # drain()'s view — the `finally` guarantees it's awaited even if
                 # gather raises, instead of being abandoned mid-flight.
-                sync_task = asyncio.create_task(self._sync_connectors(user_id, agent.tools))
+                async def _timed_connector_sync() -> None:
+                    with timings.measure("connector_sync_ms"):
+                        await self._sync_connectors(user_id, agent.tools)
+
+                sync_task = asyncio.create_task(_timed_connector_sync())
                 self._background.add(sync_task)
                 sync_task.add_done_callback(self._background.discard)
                 try:
@@ -1974,6 +1979,7 @@ class AgentRuntime:
                 # Same idea for the wall-clock deadline, read by tools that start a
                 # nested agent so they can't hand themselves a fresh budget on top
                 # of this turn's. Set from the same value the loop enforces.
+                timings.add("setup_ms", turn_started)
                 budget = agent.loop.max_turn_seconds
                 _deadline_token = current_turn_deadline.set(
                     time.monotonic() + budget if budget > 0 else None
@@ -2154,6 +2160,7 @@ class AgentRuntime:
                                 max(0, tokens_cap - sum(cumulative_usage.values()))
                                 if artifact_job else None
                             ),
+                            timings=timings,
                         )
                         segment_usage = dict(outcome.usage)
                         segment_duration_ms = outcome.duration_ms
@@ -2173,6 +2180,7 @@ class AgentRuntime:
                         )
                         if not cumulative_metrics["ttft_ms"] and outcome.ttft_ms:
                             cumulative_metrics["ttft_ms"] = outcome.ttft_ms
+                        cumulative_metrics.update(timings.as_metrics())
                         outcome.usage = dict(cumulative_usage)
                         outcome.iterations = cumulative_metrics["iterations"]
                         outcome.tool_calls = cumulative_metrics["tool_calls"]
@@ -2625,7 +2633,8 @@ class AgentRuntime:
                 if foreground is not None:
                     await foreground.deliver(to_store, metrics={
                         'iterations': outcome.iterations, 'tool_calls': outcome.tool_calls,
-                        'ttft_ms': outcome.ttft_ms, 'duration_ms': outcome.duration_ms})
+                        'ttft_ms': outcome.ttft_ms, 'duration_ms': outcome.duration_ms,
+                        **timings.as_metrics()})
                 elif to_store:
                     try:
                         await self.messages.append(session_id, to_store)
@@ -2694,7 +2703,8 @@ class AgentRuntime:
 
         logger.info(
             "Turn {} shape: iterations={} tool_calls={} ttft_ms={} duration_ms={} "
-            "tool_defs_chars={} prompt_chars={}",
+            "tool_defs_chars={} prompt_chars={} setup_ms={} connector_sync_ms={} model_ms={} "
+            "tool_ms={} confirm_ms={}",
             turn_id,
             outcome.iterations,
             outcome.tool_calls,
@@ -2702,6 +2712,7 @@ class AgentRuntime:
             outcome.duration_ms,
             outcome.tool_defs_chars,
             outcome.prompt_chars,
+            *timings.as_metrics().values(),
         )
         if self.usage is not None and not (foreground and foreground.delivered):
             self._spawn_background(
@@ -2716,6 +2727,7 @@ class AgentRuntime:
                         "tool_calls": outcome.tool_calls,
                         "ttft_ms": outcome.ttft_ms,
                         "duration_ms": outcome.duration_ms,
+                        **timings.as_metrics(),
                     },
                 )
             )

@@ -126,7 +126,8 @@ async def deliver(store, journal_id, owner_id, revision, *, orphan_before=None):
         from claw.db.models import UsageRecord
         first = await db.get(UsageRecord, digest('job-turn:' + root.id)[:32])
         if first is not None:
-            for key in ('iterations', 'tool_calls', 'ttft_ms', 'duration_ms'):
+            for key in ('iterations', 'tool_calls', 'ttft_ms', 'duration_ms', 'setup_ms',
+                        'connector_sync_ms', 'model_ms', 'tool_ms', 'confirm_ms'):
                 setattr(first, key, max(0, int(terminal.get('metrics', {}).get(key, 0) or 0)))
         payload['delivered'] = True
         row.payload = store.pack(payload)

@@ -240,6 +240,7 @@ async def test_restart_recovery_continues_checkpoint_without_duplicate_user_mess
             "elapsed_seconds": 0.03,
             "token_count": 10,
             "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+            "metrics": {"duration_ms": 480_000, "model_ms": 400_000, "tool_ms": 70_000},
             "checkpoint_messages": [],
             "tool_results": {},
             "written": [],
@@ -258,6 +259,10 @@ async def test_restart_recovery_continues_checkpoint_without_duplicate_user_mess
 
     saved = await jobs.get(job_id)
     assert saved and saved["status"] == "completed"
+    # The breakdown carries over with the total it explains.
+    assert saved["metrics"]["duration_ms"] >= 480_000
+    assert saved["metrics"]["model_ms"] >= 400_000
+    assert saved["metrics"]["tool_ms"] >= 70_000
     history = await stores["messages"].recent(session.id)
     assert [msg["role"] for msg in history].count("user") == 1
     assert history[-1]["content"] == "Recovered"

@@ -35,6 +35,7 @@ from claw.core.tool_errors import (
     settle_tool_calls,
     with_bookkeeping_failure,
 )
+from claw.core.turn_context import TurnTimings
 from claw.providers.registry import context_window, output_window
 from claw.tools.registry import ToolRegistry
 
@@ -582,6 +583,7 @@ class AgentLoop:
         before_tool: BeforeToolFn | None = None,
         resume_pending_call: dict[str, Any] | None = None,
         max_usage_tokens: int | None = None,
+        timings: TurnTimings | None = None,
     ) -> TurnOutcome:
         """Run one user turn. Mutates a copy of `messages`; returns appended messages.
 
@@ -596,6 +598,7 @@ class AgentLoop:
         `allowed_tools` is a hard limit for an untrusted caller: tools outside
         it are neither shown nor run, even if the model names one anyway.
         """
+        timings = timings or TurnTimings()
         working = [*messages, *(resume_messages or [])]
         if allowed_tools is not None:
             tool_names = set(allowed_tools) if tool_names is None else tool_names & allowed_tools
@@ -732,6 +735,7 @@ class AgentLoop:
             # waiting all of it. `None` = no budget, which asyncio.timeout
             # treats as no deadline.
             retry_count = 0
+            model_started = time.monotonic()
             try:
                 while True:
                     transport_stream_started = False
@@ -904,12 +908,22 @@ class AgentLoop:
                         prompt_chars=prompt_chars,
                     )
                 break
+            finally:
+                timings.add("model_ms", model_started)
 
             if result is None:
                 raise failures.explain(
                     ProviderError("provider stream ended without a result", error_type="protocol")
                 )
             failures.answered()
+            logger.info(
+                "Turn {} round {}: model_ms={} prompt_chars={} tools={}",
+                turn_id,
+                iterations,
+                _elapsed_ms(model_started, time.monotonic()),
+                size,
+                len(result.tool_calls),
+            )
             for key in usage_total:
                 usage_total[key] += result.usage.get(key, 0)
 
@@ -1049,11 +1063,12 @@ class AgentLoop:
                     )
                     if gated_by_confirm:
                         from claw.jobs.provider import current_execution
-                        if current_execution.get() is not None:
-                            from claw.jobs.approval import confirm as durable_confirm
-                            approved = await durable_confirm(tc.name, tc.arguments)
-                        else:
-                            approved = await confirm(turn_id, tc.name, args_preview)
+                        with timings.measure("confirm_ms"):
+                            if current_execution.get() is not None:
+                                from claw.jobs.approval import confirm as durable_confirm
+                                approved = await durable_confirm(tc.name, tc.arguments)
+                            else:
+                                approved = await confirm(turn_id, tc.name, args_preview)
                         if not approved:
                             block_message = "The user declined to run this action."
                     # Loop breaker: only counts as a runaway loop for calls nothing
@@ -1130,9 +1145,10 @@ class AgentLoop:
                                 _snapshot_workspace, self.workspace, self.snapshot_max_files
                             )
                         tool_executed = True
-                        tool_result = await self.tools.execute(
-                            tc.name, args, progress=_progress, deadline=turn_deadline
-                        )
+                        with timings.measure("tool_ms"):
+                            tool_result = await self.tools.execute(
+                                tc.name, args, progress=_progress, deadline=turn_deadline
+                            )
                         if not tool_result.startswith("Error"):
                             successful_tool_results[replay_signature] = tool_result
                 failures.record(
