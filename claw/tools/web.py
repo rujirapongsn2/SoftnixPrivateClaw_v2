@@ -6,17 +6,18 @@ configured it's preferred instead, since Brave's API returns higher-quality,
 structured results.
 """
 
+import asyncio
 import re
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
+from claw.security.public_fetch import PageFetchError, fetch_public_page
 from claw.tools.base import Tool
+from claw.tools.html_text import html_to_text
 
 _MAX_FETCH_CHARS = 30_000
-_TAG_RE = re.compile(r"<(script|style)[\s\S]*?</\1>|<[^>]+>")
-_WS_RE = re.compile(r"\n{3,}|[ \t]{2,}")
 
 # Mimic a real browser — DuckDuckGo's HTML endpoint returns an empty page to
 # obvious bots/unknown user agents.
@@ -47,15 +48,9 @@ def _unwrap_ddg_url(url: str) -> str:
     return url
 
 
-def _html_to_text(html: str) -> str:
-    text = _TAG_RE.sub(" ", html)
-    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-    return _WS_RE.sub("\n", text).strip()
-
-
 class WebFetchTool(Tool):
     name = "web_fetch"
-    description = "Fetch a URL and return its readable text content."
+    description = "Fetch a public web URL and return its readable text content."
     parameters = {
         "type": "object",
         "properties": {"url": {"type": "string", "description": "http(s) URL"}},
@@ -69,15 +64,17 @@ class WebFetchTool(Tool):
         cached = cached_source(url)
         if cached:
             return f"[{cached['status']}] {url}\n\n{cached['text']}"
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
-            resp = await client.get(url, headers={"User-Agent": "ClawAgent/0.1"})
-        content_type = resp.headers.get("content-type", "")
-        body = resp.text
-        text = _html_to_text(body) if "html" in content_type else body
-        if len(text) > _MAX_FETCH_CHARS:
+        try:
+            page = await fetch_public_page(url, user_agent="ClawAgent/0.1")
+        except PageFetchError as exc:
+            return f"Error: could not fetch {url}: {exc}"
+        text = page.text
+        if "html" in page.content_type:
+            text = await asyncio.to_thread(html_to_text, text)
+        if page.truncated or len(text) > _MAX_FETCH_CHARS:
             text = text[:_MAX_FETCH_CHARS] + "\n... (truncated)"
-        await record_source(url, text, resp.status_code)
-        return f"[{resp.status_code}] {url}\n\n{text}"
+        await record_source(url, text, page.status_code)
+        return f"[{page.status_code}] {url}\n\n{text}"
 
 
 class WebSearchTool(Tool):

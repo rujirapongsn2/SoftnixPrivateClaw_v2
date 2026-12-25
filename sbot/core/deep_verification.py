@@ -371,7 +371,7 @@ class TaskVerifier(DocumentVerifier):
         import httpx
         from claw.security.ssrf import pinned_client
         from sbot.tools.api import _read_capped
-        from sbot.tools.web import _html_to_text
+        from claw.tools.html_text import html_to_text
 
         urls = self.specification.get("source_urls")
         if not isinstance(urls, list) or not 0 < len(urls) <= 5 or any(not isinstance(u, str) for u in urls):
@@ -392,7 +392,7 @@ class TaskVerifier(DocumentVerifier):
                             continue
                         response.raise_for_status()
                         body = await _read_capped(response)
-                        text = _html_to_text(body)
+                        text = html_to_text(body)
                         sources.append(
                             {
                                 "url": str(url),

@@ -232,8 +232,8 @@ async def test_xlsx_runtime_uses_trusted_generator_without_shell(stores, db_fact
 async def test_multisource_research_finishes_in_chat_without_artifact(stores, db_factory, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    fetch = AsyncMock(return_value=SimpleNamespace(status_code=200, headers={'content-type': 'text/plain'}, text='Verified retrieval fixture'))
-    monkeypatch.setattr('httpx.AsyncClient.get', fetch)
+    fetch = AsyncMock(return_value=SimpleNamespace(status_code=200, content_type='text/plain', truncated=False, text='Verified retrieval fixture'))
+    monkeypatch.setattr('claw.tools.web.fetch_public_page', fetch)
     runtime, jobs, worker, user, session, provider = await prepare(stores, db_factory, tmp_path, [
         [ChatResult(content=None, tool_calls=[ToolCall('s1', 'web_fetch', {'url': 'https://one.test/source'})])],
         [ChatResult(content=None, tool_calls=[ToolCall('s2', 'web_fetch', {'url': 'https://two.test/source'})])],
@@ -271,8 +271,8 @@ async def test_research_source_cache_survives_new_worker_claim(stores, db_factor
     from claw.jobs.contracts import StepOutcome
     from claw.tools.web import WebFetchTool
     runtime, jobs, _, user, session, _ = await prepare(stores, db_factory, tmp_path, [])
-    fetch = AsyncMock(return_value=SimpleNamespace(status_code=200, headers={'content-type': 'text/plain'}, text='Retained source'))
-    monkeypatch.setattr('httpx.AsyncClient.get', fetch)
+    fetch = AsyncMock(return_value=SimpleNamespace(status_code=200, content_type='text/plain', truncated=False, text='Retained source'))
+    monkeypatch.setattr('claw.tools.web.fetch_public_page', fetch)
     await runtime.handle_message(user.id, session.id, 'Research multiple sources and summarize findings.')
     first = await jobs.claim('first', {'privateclaw.turn'})
     ctx = ExecutionContext(jobs, first)
@@ -377,8 +377,8 @@ async def test_short_turn_stays_foreground(stores, db_factory, tmp_path):
 async def test_research_promotion_retains_fetched_sources(stores, db_factory, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    fetch = AsyncMock(return_value=SimpleNamespace(status_code=200, headers={'content-type': 'text/plain'}, text='Evidence'))
-    monkeypatch.setattr('httpx.AsyncClient.get', fetch)
+    fetch = AsyncMock(return_value=SimpleNamespace(status_code=200, content_type='text/plain', truncated=False, text='Evidence'))
+    monkeypatch.setattr('claw.tools.web.fetch_public_page', fetch)
     runtime, jobs, worker, user, session, _ = await prepare(stores, db_factory, tmp_path, [
         [ChatResult(content=None, tool_calls=[ToolCall('a', 'web_fetch', {'url': 'https://one.test/source'})])],
         [ChatResult(content=None, tool_calls=[ToolCall('plan', 'update_plan', {
