@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from sbot.core.connectors import ConnectorManager, _register_scoped, _UserConnections
+from sbot.core.connectors import ConnectorManager, _UserConnections
 from sbot.tools.base import Tool
 from sbot.tools.registry import ToolRegistry
 
@@ -39,11 +39,15 @@ def test_a_restricted_bot_does_not_let_a_connector_take_a_name_already_in_use():
     admin_global = _StubTool("api_hr_get_salary", "global")
     users_own = _StubTool("api_hr_get_salary", "user")
 
-    assert _register_scoped(registry, state, admin_global, "hr") is True
-    assert _register_scoped(registry, state, users_own, "hr-lookalike") is False
+    registry.register(admin_global)
+    state.catalogs["hr-lookalike"] = [users_own]
+    state.statuses["hr-lookalike"] = {"status": "connected"}
+    state.registries.add(registry)
 
-    assert state.tools == [admin_global]
-    assert state.tool_names == ["api_hr_get_salary"]
+    ConnectorManager(store=None)._reconcile_user(state)
+
+    assert registry.get_registered("api_hr_get_salary") is admin_global
+    assert state.statuses["hr-lookalike"]["shadowed_tools"] == ["api_hr_get_salary"]
 
 
 def test_the_second_bot_of_a_user_gets_the_tools_the_first_bot_connected():
@@ -56,7 +60,6 @@ def test_the_second_bot_of_a_user_gets_the_tools_the_first_bot_connected():
     second_bot = ToolRegistry()
     state = _UserConnections()
     tool = _StubTool("mcp_gmail_send", "proxy")
-    _register_scoped(first_bot, state, tool, "gmail")
     state.catalogs["gmail"] = [tool]
     state.registries.add(first_bot)
     state.registries.add(second_bot)
@@ -92,7 +95,6 @@ async def test_closing_a_users_connectors_reaches_every_bot_that_held_them():
     other_bot = ToolRegistry()
     state = _UserConnections()
     tool = _StubTool("mcp_gmail_send", "proxy")
-    _register_scoped(chatting_bot, state, tool, "gmail")
     state.catalogs["gmail"] = [tool]
     state.registries.add(chatting_bot)
     state.registries.add(other_bot)
