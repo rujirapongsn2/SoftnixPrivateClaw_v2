@@ -23,6 +23,11 @@ _UNAVAILABLE_RETRY_INTERVAL = timedelta(minutes=30)
 _LEASE = timedelta(minutes=3)
 _POLL_SECONDS = 60
 _PROBE_TIMEOUT = 30
+_PROBE_TOKENS = 8
+# Reasoning counts towards the limit, so a model that thinks before answering
+# returns nothing at all under a small one and would look broken. This is only
+# a ceiling: a model is billed for the tokens it uses.
+_PROBE_RETRY_TOKENS = 1024
 _PERMANENT = {"auth_failed", "permission_denied", "quota_exhausted", "model_not_found"}
 _PROBE_TOOLS = [{
     "type": "function",
@@ -252,20 +257,17 @@ class ModelHealthService:
                     self.provider.chat(
                         [{"role": "user", "content": "Reply OK."}],
                         tools=_PROBE_TOOLS, model=model_name,
-                        max_tokens=8, temperature=0,
+                        max_tokens=_PROBE_TOKENS, temperature=0,
                         api_key=key or None, api_base=base,
                     ),
                     timeout=_PROBE_TIMEOUT,
                 )
                 if not _usable_probe_result(result):
-                    # Some reasoning models consume an eight-token budget
-                    # before producing visible text. Retry only this rare
-                    # empty case with a still-small allowance.
                     result = await asyncio.wait_for(
                         self.provider.chat(
                             [{"role": "user", "content": "Reply OK."}],
                             tools=_PROBE_TOOLS, model=model_name,
-                            max_tokens=64, temperature=0,
+                            max_tokens=_PROBE_RETRY_TOKENS, temperature=0,
                             api_key=key or None, api_base=base,
                         ),
                         timeout=_PROBE_TIMEOUT,
