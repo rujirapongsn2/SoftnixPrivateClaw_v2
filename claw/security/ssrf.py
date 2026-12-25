@@ -118,14 +118,23 @@ async def resolve_public_ip(url: str) -> str | None:
     return addresses[0] if addresses else None
 
 
+def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # is_global alone is true for multicast and for IPv6 site-local (fec0::/10).
+    return (
+        address.is_global
+        and not address.is_multicast
+        and not (isinstance(address, ipaddress.IPv6Address) and address.is_site_local)
+    )
+
+
 def _assert_public(subject: str, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-    if not address.is_global:
+    if not _is_public(address):
         raise UnsafeUrlError(f"{subject} a non-public address: {address}")
     if isinstance(address, ipaddress.IPv6Address):
         for prefix in _V4_EMBEDDING_PREFIXES:
             if address in prefix:
                 embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-                if not embedded.is_global:
+                if not _is_public(embedded):
                     raise UnsafeUrlError(
                         f"{subject} a non-public address: {address} (embeds {embedded})"
                     )
@@ -219,7 +228,9 @@ class PinnedTransport(httpx.AsyncBaseTransport):
                 url.copy_with(host=address),
                 headers=headers,
                 stream=request.stream,
-                extensions={**request.extensions, "sni_hostname": url.host},
+                # raw_host: url.host is the Unicode form, which ssl would
+                # re-encode with older IDNA rules into a different domain.
+                extensions={**request.extensions, "sni_hostname": url.raw_host.decode("ascii")},
             )
             try:
                 return await inner.handle_async_request(pinned)
