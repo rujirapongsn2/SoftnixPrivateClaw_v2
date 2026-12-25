@@ -42,6 +42,7 @@ from sbot.tools.project import (
     PROJECT_ACTIONS_REQUIRING_CONFIRMATION,
 )
 from sbot.tools.registry import ToolRegistry
+from claw.core.tool_offer import ToolOffer
 from claw.core.tool_errors import (
     TurnFailures,
     guard_arguments,
@@ -439,6 +440,7 @@ class AgentLoop:
         max_turn_seconds: float = 600,
         max_context_chars: int | None = None,
         max_recovery_output_tokens: int | None = None,
+        max_connector_tool_chars: int = 0,
     ):
         self.provider = provider
         self.tools = tools
@@ -451,6 +453,7 @@ class AgentLoop:
         self.temperature = temperature
         self.arg_guard = arg_guard
         self.workspace = workspace
+        self.max_connector_tool_chars = max_connector_tool_chars
 
     async def run_turn(
         self, turn_id: str, messages: list[dict[str, Any]], emit: Emit, *args: Any, **kwargs: Any
@@ -498,6 +501,7 @@ class AgentLoop:
             completed_record = durable.state.get('completion_record')
             if completed_record:
                 self.tools.get('finish_step').result = completed_record
+        offer = ToolOffer(self.tools, working, max_connector_chars=self.max_connector_tool_chars)
         base_len = len(working)
         usage_total: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         effective_model = model or self.model
@@ -576,15 +580,15 @@ class AgentLoop:
                     break
             iterations += 1
             result: ChatResult | None = None
-            definitions = self.tools.get_definitions()
+            definitions = offer.definitions()
             if finalize_only:
                 definitions = [d for d in definitions if d['function']['name'] == 'finish_step']
-            prompt = _prompt_messages(working, base_len, sent_results)
+            prompt = offer.prompt(_prompt_messages(working, base_len, sent_results))
             size = _prompt_size(prompt)
             if size > ceiling and _compact_sent_tool_results(sent_order, sent_results):
                 # Past the ceiling, fitting the context window outranks keeping the
                 # cached prefix intact — but only here, not on every iteration.
-                prompt = _prompt_messages(working, base_len, sent_results)
+                prompt = offer.prompt(_prompt_messages(working, base_len, sent_results))
                 size = _prompt_size(prompt)
                 logger.info("Turn {} compacted stale tool results to {} chars", turn_id, size)
             if completion_instruction:
@@ -880,6 +884,8 @@ class AgentLoop:
                     last_signature = signature
                     repeats = 0
                 refusal = None if block_message is not None else failures.refused_repeat(tc.name, tc.arguments)
+                if refusal is None and block_message is None:
+                    refusal = offer.intercept(tc.name, tc.arguments)
                 if refusal is not None:
                     # Skips the confirmation and guards below: nothing will run.
                     block_message = refusal

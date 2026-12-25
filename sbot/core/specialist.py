@@ -46,6 +46,7 @@ DELEGATABLE_TOOLS = frozenset(
 SPECIALIST_ALWAYS_TOOLS = INTRINSIC_TOOLS
 
 _DEFAULT_BUDGET_SECONDS = 300.0
+_MIN_STEPS_TO_LOAD_TOOLS = 5
 
 # How much of a specialist's reply accumulates before it is forwarded to its
 # assignment card. Per-token forwarding would put thousands of events through a
@@ -619,6 +620,10 @@ class SpecialistRunner:
             workspace=self.workspace,
             max_turn_seconds=budget,
             arg_guard=self.arg_guard,
+            # Loading a tool takes a step, which a run this short cannot spare.
+            max_connector_tool_chars=(
+                self.llm_settings.max_connector_tool_chars if max_iterations >= _MIN_STEPS_TO_LOAD_TOOLS else 0
+            ),
         )
         # Opt-out, not unconditional: a caller whose prompt reserves "answer in
         # text instead of calling the tool" as a distinct signal cannot also

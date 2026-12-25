@@ -404,6 +404,7 @@ class ClawAgent:
             arg_guard=self._guard_tool_args if policy is not None else None,
             workspace=workspace,
             max_turn_seconds=settings.llm.max_turn_seconds,
+            max_connector_tool_chars=settings.llm.max_connector_tool_chars,
         )
 
     def _guard_tool_args(self, tool_name: str, args: dict) -> tuple[dict, str | None]:

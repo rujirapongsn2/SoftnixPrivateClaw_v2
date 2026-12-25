@@ -533,7 +533,7 @@ class McpToolProxy(Tool):
         self._on_catalog_error = on_catalog_error
         self.idempotent = repeat_safe(annotations)
         self._remote_name = tool_name
-        self._connector_name = connector
+        self._connector_name = self.connector = connector
         self._tool_call_timeout_seconds = tool_call_timeout_seconds
         self.name = f"mcp_{connector}_{tool_name}"
         self.description = f"[{connector}] {_clip(description or tool_name, _MAX_TOOL_DESCRIPTION_CHARS)}"

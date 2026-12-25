@@ -23,6 +23,8 @@ class Tool(ABC):
     # True only when an identical repeat cannot add an effect (read-only or
     # idempotent). Such a call is sent again even after an unknown outcome.
     idempotent: bool = False
+    # The connector this tool belongs to; empty for built-in tools.
+    connector: str = ""
 
     @abstractmethod
     async def execute(self, **kwargs: Any) -> str:

@@ -35,6 +35,7 @@ from claw.core.context import (
     vision_note,
 )
 from claw.workspace.usage import is_cleanup_command
+from claw.core.tool_offer import LOAD_TOOL
 from claw.core.turn_context import TurnTimings, current_session_id, current_turn_deadline
 from claw.core.events import (
     ThinkingDeltaEvent,
@@ -268,8 +269,9 @@ def _checkpoint_tool_names(messages: list[dict]) -> set[str]:
 
 
 # Tools whose success says nothing about the task moving forward: a plan update
-# always "succeeds", so it must not keep a stuck turn running in the background.
-_PROGRESS_NEUTRAL_TOOLS = {"update_plan"}
+# or loading tool definitions always "succeeds", so it must not keep a stuck turn
+# running in the background.
+_PROGRESS_NEUTRAL_TOOLS = {"update_plan", LOAD_TOOL}
 # A promoted job remembers this many result fingerprints to tell new progress
 # from a repeat; bounded so a long job cannot grow its checkpoint row forever.
 _PROGRESS_SIGNATURES_KEPT = 500
@@ -557,6 +559,7 @@ class ClawAgent:
             workspace=workspace,
             max_turn_seconds=settings.llm.max_turn_seconds,
             snapshot_max_files=settings.workspace.snapshot_max_files,
+            max_connector_tool_chars=settings.llm.max_connector_tool_chars,
         )
 
     def _guard_tool_args(self, tool_name: str, args: dict) -> tuple[dict, str | None]:

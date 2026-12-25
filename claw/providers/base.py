@@ -10,8 +10,13 @@ final result rather than as partial deltas.
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+
+# Tools the model may name in this call although their definitions were not sent
+# (claw/core/tool_offer.py). Read only when recovering tool calls written as text.
+unlisted_tool_names: ContextVar[frozenset[str]] = ContextVar("unlisted_tool_names", default=frozenset())
 
 
 @dataclass(slots=True)

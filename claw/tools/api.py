@@ -125,7 +125,7 @@ class GenericApiTool(Tool):
         connector_ref: Callable[[], Any] | None = None,
     ):
         self._connector = connector
-        self._connector_name = connector.name
+        self._connector_name = self.connector = connector.name
         # `connector_ref`, when given, is looked up fresh on every call instead
         # of using the captured `connector` — used only for admin-global
         # connectors (see claw/core/connectors.py's sync_global), and the exact
