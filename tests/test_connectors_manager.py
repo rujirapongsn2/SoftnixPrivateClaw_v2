@@ -58,7 +58,7 @@ async def test_cancel_scope_error_becomes_connector_error_not_a_500(db_factory, 
     cancel scope") from a broken connector's handshake. CancelledError is a
     BaseException, so it bypasses the generic `except Exception` and, left
     unhandled, would escape sync_tools → the /connectors endpoint as a 500
-    (the intermittent failure this guards against). _connect_one must turn it
+    (the intermittent failure this guards against). SessionHost must turn it
     into a normal connector error instead — as long as the surrounding task
     isn't itself being cancelled."""
     users = UserStore(db_factory)
@@ -81,11 +81,9 @@ async def test_cancel_scope_error_becomes_connector_error_not_a_500(db_factory, 
 
 
 async def test_teardown_cancel_scope_error_does_not_escape(db_factory, monkeypatch):
-    """Symmetric to the connect path: tearing down a broken connector's
-    half-entered context on a later rebuild can raise CancelledError from
-    anyio's cross-task cancel-scope exit. _close_user must absorb it too —
-    otherwise it escapes sync_tools → the /connectors endpoint as a 500 on the
-    NEXT sync (config change / cooldown expiry), not just the first."""
+    """Closing a connection can raise CancelledError from inside the MCP SDK.
+    It must stay with the connection: escaping sync_tools would turn the next
+    /connectors listing into a 500, or abort a chat turn."""
     users = UserStore(db_factory)
     user = await users.create(email="teardown@x.io", password_hash="h")
     store = ConnectorStore(db_factory)
@@ -98,7 +96,11 @@ async def test_teardown_cancel_scope_error_does_not_escape(db_factory, monkeypat
 
             return Listed()
 
+    def fail_to_unwind():
+        raise asyncio.CancelledError("Cancelled via cancel scope on teardown")
+
     async def ok_connect(self, stack, connector):
+        stack.callback(fail_to_unwind)
         session = FakeSession()
         return session, await session.list_tools()
 
@@ -108,14 +110,6 @@ async def test_teardown_cancel_scope_error_does_not_escape(db_factory, monkeypat
     registry = ToolRegistry()
     await mgr.sync_tools(user.id, registry)
 
-    # Replace the live stack with one whose aclose raises a cross-task
-    # CancelledError (what anyio surfaces when a context entered on another
-    # task is exited here), then force a rebuild via invalidate().
-    class CancellingStack:
-        async def aclose(self):
-            raise asyncio.CancelledError("Cancelled via cancel scope on teardown")
-
-    mgr._users[user.id].stack = CancellingStack()
     await mgr.invalidate(user.id)
 
     # Must NOT raise — the teardown cancellation is absorbed and the rebuild
@@ -223,6 +217,11 @@ async def test_connectors_connect_concurrently_not_sequentially(db_factory, monk
     assert all(status[name]["status"] == "connected" for name in names)
 
 
+async def _settle(state) -> None:
+    """Wait for the reconnects a sync left running in the background."""
+    await asyncio.gather(*state.retries.values())
+
+
 class _FlakyConnect:
     """Fails the first N connect attempts, then succeeds. Tracks attempt count.
 
@@ -272,6 +271,7 @@ async def test_errored_connector_is_retried_on_next_sync_without_config_change(d
     # No DB change at all — same signature — yet with cooldown=0 the connector
     # is retried instead of the cache short-circuiting sync_tools.
     await mgr.sync_tools(user.id, registry)
+    await _settle(mgr._users[user.id])
     assert (await mgr.status(user.id))["flaky"]["status"] == "connected"
     assert flaky.attempts == 2
 
@@ -321,9 +321,10 @@ async def test_errored_connector_retried_after_cooldown_elapses(db_factory, monk
     assert flaky.attempts == 1
 
     # Pretend the failure happened well before the cooldown window.
-    mgr._users[user.id].errored_monotonic -= 120
+    mgr._users[user.id].errored_monotonic["flaky"] -= 120
 
     await mgr.sync_tools(user.id, registry)
+    await _settle(mgr._users[user.id])
     assert (await mgr.status(user.id))["flaky"]["status"] == "connected"
     assert flaky.attempts == 2
 
@@ -1771,23 +1772,26 @@ async def test_repeatedly_failing_connector_backs_off_progressively(db_factory, 
 
     await mgr.sync_tools(user.id, registry)
     assert flaky.attempts == 1
-    assert mgr._users[user.id].error_streak == 1
+    assert mgr._users[user.id].error_streaks["dead"] == 1
 
     # One cooldown later the second attempt happens, taking the streak to 2 —
     # which doubles the window to 120s.
-    mgr._users[user.id].errored_monotonic -= 61
+    mgr._users[user.id].errored_monotonic["dead"] -= 61
     await mgr.sync_tools(user.id, registry)
+    await _settle(mgr._users[user.id])
     assert flaky.attempts == 2
-    assert mgr._users[user.id].error_streak == 2
+    assert mgr._users[user.id].error_streaks["dead"] == 2
 
     # 61s is now no longer enough to earn a retry.
-    mgr._users[user.id].errored_monotonic -= 61
+    mgr._users[user.id].errored_monotonic["dead"] -= 61
     await mgr.sync_tools(user.id, registry)
+    await _settle(mgr._users[user.id])
     assert flaky.attempts == 2
 
     # 121s is.
-    mgr._users[user.id].errored_monotonic -= 121
+    mgr._users[user.id].errored_monotonic["dead"] -= 121
     await mgr.sync_tools(user.id, registry)
+    await _settle(mgr._users[user.id])
     assert flaky.attempts == 3
 
 
@@ -1804,14 +1808,15 @@ async def test_connector_recovery_resets_the_backoff(db_factory, monkeypatch):
     registry = ToolRegistry()
 
     await mgr.sync_tools(user.id, registry)
-    assert mgr._users[user.id].error_streak == 1
+    assert mgr._users[user.id].error_streaks["flaky"] == 1
 
-    mgr._users[user.id].errored_monotonic -= 61
+    mgr._users[user.id].errored_monotonic["flaky"] -= 61
     await mgr.sync_tools(user.id, registry)
+    await _settle(mgr._users[user.id])
     assert (await mgr.status(user.id))["flaky"]["status"] == "connected"
     # A healthy sync clears the streak, so the next failure starts from the
     # plain cooldown rather than an already-multiplied one.
-    assert mgr._users[user.id].error_streak == 0
+    assert mgr._users[user.id].error_streaks == {}
 
 
 async def test_deleting_a_failing_global_connector_leaves_no_bookkeeping_behind(db_factory, monkeypatch):
@@ -1859,6 +1864,7 @@ async def test_a_deleted_connector_does_not_reset_a_live_one_s_backoff(db_factor
     await mgr.sync_global()
     mgr._global.errored_monotonic["survivor"] -= 61
     await mgr.sync_global()
+    await _settle(mgr._global)
     assert mgr._global.error_streaks["survivor"] == 2
 
     await mgr.close_global(doomed.name, doomed.id)
@@ -1866,6 +1872,7 @@ async def test_a_deleted_connector_does_not_reset_a_live_one_s_backoff(db_factor
 
     mgr._global.errored_monotonic["survivor"] -= 121
     await mgr.sync_global()
+    await _settle(mgr._global)
     assert "doomed" not in mgr._global.error_streaks
     assert mgr._global.error_streaks["survivor"] == 3
 

@@ -35,6 +35,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 from pydantic_core import PydanticSerializationError
 
+from claw.core.mcp_session import SessionHost
 from claw.core.tool_errors import Category, SideEffect, is_control_flow, tool_failure
 from claw.db.stores import ConnectorStore
 from claw.auth.mcp_oauth import McpAuthorizationNeeded, McpOAuth, McpReauthorizationRequired
@@ -469,23 +470,9 @@ class _CatalogWorker:
             await asyncio.gather(self.task, return_exceptions=True)
 
 
-def _register_scoped(registry: ToolRegistry, state, tool: Tool, connector_name: str) -> bool:
-    """Register `tool` unless its name is already taken in this registry.
-
-    ToolRegistry.register is a bare dict assignment, and a user's connectors are
-    registered after the admin-global ones, so without this a user could name a
-    connector/operation so that `api_hr_get_salary` (or `mcp_...`) collides with
-    an admin-global tool and silently take over every call the model makes to
-    that name — including calls issued by a shared skill written against the
-    global connector. First registration wins: globals, then the user's own.
-    """
-    if registry.has(tool.name):
-        logger.warning("Connector {} tool {} not registered: name already taken", connector_name, tool.name)
-        return False
-    registry.register(tool)
-    state.tool_names.append(tool.name)
-    state.tools.append(tool)
-    return True
+def _row_signature(connector: Any) -> tuple:
+    """Changes whenever the stored connector is edited or recreated."""
+    return (connector.id, connector.updated_at.isoformat())
 
 
 def _clip(text: str, limit: int) -> str:
@@ -651,6 +638,8 @@ async def call_mcp_tool(
         )
     except _NOT_SENT as exc:
         await unavailable(proxy._connector_name)
+        if isinstance(exc, anyio.ClosedResourceError) and proxy._on_catalog_error is not None:
+            proxy._on_catalog_error()  # its refresh notices the dead session
         return tool_failure(
             proxy.name,
             Category.TEMPORARILY_UNAVAILABLE,
@@ -698,8 +687,6 @@ async def call_mcp_tool(
 
 @dataclass
 class _UserConnections:
-    signature: tuple = ()
-    stack: AsyncExitStack | None = None
     tool_names: list[str] = field(default_factory=list)
     tools: list[Tool] = field(default_factory=list)
     registries: "weakref.WeakSet[ToolRegistry]" = field(default_factory=weakref.WeakSet)
@@ -707,19 +694,29 @@ class _UserConnections:
     own_names: set[str] = field(default_factory=set)
     workers: dict[str, _CatalogWorker] = field(default_factory=dict)
     statuses: dict[str, dict] = field(default_factory=dict)
-    # connector id -> (name, the stack its session lives in), nested inside
-    # `stack` so one connector can be closed without the rest.
-    connector_stacks: dict[str, tuple[str, AsyncExitStack]] = field(default_factory=dict)
-    # time.monotonic() of the most recent sync that left at least one connector
-    # in "error"; drives the retry cooldown in sync_tools. Monotonic (not
-    # wall-clock) so an NTP/clock adjustment can't skew the cooldown window.
-    # None once a sync ends fully healthy.
-    errored_monotonic: float | None = None
-    # Consecutive syncs that ended with at least one connector in "error", used
-    # to lengthen the cooldown (see _backoff_seconds). Carried across the state
-    # object being rebuilt on every sync — otherwise it would reset to 0 each
-    # time and the backoff could never grow.
-    error_streak: int = 0
+    # Everything below is keyed by connector name, so one connector can fail,
+    # retry or close without touching the others.
+    signatures: dict[str, tuple] = field(default_factory=dict)
+    stacks: dict[str, SessionHost] = field(default_factory=dict)
+    # time.monotonic() of the last failure; drives the retry cooldown. Monotonic
+    # (not wall-clock) so a clock adjustment can't skew the window.
+    errored_monotonic: dict[str, float] = field(default_factory=dict)
+    # Consecutive failures, which lengthen that cooldown (see _backoff_seconds).
+    error_streaks: dict[str, int] = field(default_factory=dict)
+    # Background reconnects in flight.
+    retries: dict[str, asyncio.Task] = field(default_factory=dict)
+
+    def tracked_names(self) -> set[str]:
+        """Every connector name this state holds anything for."""
+        return (
+            self.signatures.keys()
+            | self.statuses.keys()
+            | self.catalogs.keys()
+            | self.workers.keys()
+            | self.stacks.keys()
+            | self.retries.keys()
+            | self.error_streaks.keys()
+        )
 
 
 @dataclass
@@ -734,7 +731,7 @@ class _GlobalConnections:
 
     Reconnects are scoped to ONE connector at a time: `stacks`, `signatures`,
     and `errored_monotonic` are all keyed by connector name, each with its
-    own AsyncExitStack, so editing, fixing, or removing connector A never
+    own SessionHost, so editing, fixing, or removing connector A never
     tears down or reconnects connector B's already-live session — a single
     misconfigured or slow pre-built connector no longer causes a momentary
     disruption for every OTHER pre-built connector's users too (see
@@ -746,7 +743,7 @@ class _GlobalConnections:
     """
 
     signature: tuple = ()
-    stacks: dict[str, AsyncExitStack] = field(default_factory=dict)
+    stacks: dict[str, SessionHost] = field(default_factory=dict)
     signatures: dict[str, tuple] = field(default_factory=dict)
     sessions: dict[str, Any] = field(default_factory=dict)
     # The connector row each name is currently serving. A kind="api" tool has
@@ -757,8 +754,8 @@ class _GlobalConnections:
     workers: dict[str, _CatalogWorker] = field(default_factory=dict)
     statuses: dict[str, dict] = field(default_factory=dict)
     errored_monotonic: dict[str, float] = field(default_factory=dict)
-    # Per-connector version of _UserConnections.error_streak.
     error_streaks: dict[str, int] = field(default_factory=dict)
+    retries: dict[str, asyncio.Task] = field(default_factory=dict)
     # True once sync_global has completed at least one full pass. Guards the
     # lock-busy bypass in sync_global: skipping the refresh when the lock is
     # contended is safe once the pool has been populated at least once (the
@@ -771,7 +768,7 @@ class _GlobalConnections:
     def tracked_names(self) -> set[str]:
         """Every connector name this pool holds ANY state for.
 
-        Deliberately the union of all eight name-keyed dicts, not `stacks`
+        Deliberately the union of every name-keyed dict, not `stacks`
         alone: a kind="api" connector never opens a session, so it only ever
         appears in `signatures`/`proxies`/`statuses`/`errored_monotonic` (see
         sync_global). Driving sync_global's "no longer enabled" cleanup off
@@ -797,6 +794,7 @@ class _GlobalConnections:
             | self.signatures.keys()
             | self.errored_monotonic.keys()
             | self.error_streaks.keys()
+            | self.retries.keys()
         )
 
 
@@ -875,6 +873,9 @@ class ConnectorManager:
                 continue
             owned = set(self._global.statuses[name].get("tool_names", []))
             global_tools.extend(t for t in self._global.proxies.get(name, []) if t.name in owned)
+        # By name, not by who connected last: a stable tool order keeps the
+        # provider's prompt cache valid across background reconnects.
+        state.catalogs = dict(sorted(state.catalogs.items()))
         desired = global_tools + [t for tools in state.catalogs.values() for t in tools]
         for registry in state.registries:
             for tool in state.tools:
@@ -940,6 +941,13 @@ class ConnectorManager:
                     raise
                 except Exception as exc:
                     if state.workers.get(connector.name) is not worker:
+                        return
+                    host = state.stacks.get(connector.name)
+                    if host is not None and isinstance(exc, anyio.ClosedResourceError):
+                        # Asking again cannot revive a closed session. Drop it,
+                        # so the next sync reconnects.
+                        logger.warning("MCP connector {} lost its connection", connector.name)
+                        host.abort()
                         return
                     state.statuses.get(connector.name, {})["refresh_error"] = (
                         "Tool discovery failed; retained previous catalog. Retrying in 60 seconds."
@@ -1078,217 +1086,246 @@ class ConnectorManager:
 
     async def sync_tools(self, user_id: str, registry: ToolRegistry) -> None:
         """Ensure the registry reflects the user's enabled connectors. Cheap
-        when unchanged. A connector that ended in "error" last time (including
-        a connect timeout) is retried here even though its config didn't change
-        — otherwise a transient failure would cache as permanently broken until
-        an admin edits the connector. But that retry tears down and reconnects
-        ALL of the user's connectors, waiting the full connect timeout for the
-        broken one — up to a connector's own `timeout_ms` override if it has
-        one (see `_effective_timeout_seconds`), which can be as long as
-        `_MAX_TIMEOUT_MS` (120s), not just the shorter instance-wide default —
-        and this method runs on every chat turn and every /connectors
-        listing. So the retry is held off for
-        `error_retry_cooldown_seconds` after the failure: within that window we
-        short-circuit on the cached (error) state, exactly as for an unchanged
-        all-healthy config, keeping turns and page loads fast. A config change
-        (signature) or an explicit invalidate() still forces an immediate
-        rebuild regardless of the cooldown.
+        when unchanged, and called on every chat turn and /connectors listing.
+
+        Each connector is handled on its own, so a broken one never costs the
+        healthy ones their sessions:
+
+        - new, edited or invalidated: connected here, and the caller waits
+          (bounded by `_effective_timeout_seconds`), because the turn may need it;
+        - failed earlier, or its connection has dropped: reconnected in the
+          background once its cooldown is over. The caller does not wait; the
+          tools appear in the registry when the connection is up.
 
         Also merges in the admin-global connectors this user can reach (see
         ConnectorStore.enabled_accessible): sync_global() first refreshes the
-        shared pool, then any global connector not shadowed by one of this
-        user's own (by name) gets its already-built tool proxies registered
-        into this user's registry — bound to the shared session, never
-        entered into this user's own stack, since a global connector's
-        lifecycle belongs to the shared pool, not this user."""
+        shared pool, then _reconcile_user registers the pool's already-built
+        proxies, except those shadowed by a same-named connector of this user's.
+        They stay bound to the shared session, whose lifecycle belongs to the
+        pool, not this user."""
         await self.sync_global()
         async with self._lock(user_id):
             connectors = await self.store.enabled_for_user(user_id)
-            own_names = {c.name for c in connectors}
-            global_state = self._global
-            effective_global = tuple(
-                sorted(
-                    name
-                    for name, status in global_state.statuses.items()
-                    if status.get("status") == "connected" and name not in own_names
-                )
-            )
-            signature = (
-                tuple(sorted((c.id, c.updated_at.isoformat()) for c in connectors)),
-                global_state.signature,
-                effective_global,
-            )
-            state = self._users.get(user_id)
-            had_error = state is not None and any(s.get("status") == "error" for s in state.statuses.values())
-            within_error_cooldown = (
-                had_error
-                and state.errored_monotonic is not None
-                and (time.monotonic() - state.errored_monotonic) < self._backoff_seconds(state.error_streak)
-            )
-            if (
-                state is not None
-                and state.signature == signature
-                and (not had_error or within_error_cooldown)
-            ):
-                state.registries.add(registry)
-                self._reconcile_user(state)
-                return
-            # The state object below is replaced wholesale, so the streak has to
-            # be carried by hand or the backoff resets to zero on every sync. A
-            # changed signature means an admin/user edited the config — treat
-            # that as "I fixed it" and start the backoff over.
-            previous_streak = state.error_streak if state is not None and state.signature == signature else 0
-
-            previous_registries = set(state.registries) if state is not None else set()
-            await self._close_user(user_id, registry)
-            # _close_user can genuinely await real I/O (tearing down MCP
-            # sessions), which yields to the event loop — a concurrent
-            # sync_global() (another user's turn, or an admin editing one
-            # global connector) could reconnect one or more connectors in
-            # that window. self._global is mutated in place (never swapped to
-            # a new object — see _GlobalConnections), so `global_state`
-            # still refers to the live, current object either way; but its
-            # .statuses/.proxies entries for whichever connector(s) just
-            # changed need re-reading now, after the only await between here
-            # and where they're used, so effective_global/signature reflect
-            # the latest state rather than the snapshot taken before the await.
-            global_state = self._global
-            effective_global = tuple(
-                sorted(
-                    name
-                    for name, status in global_state.statuses.items()
-                    if status.get("status") == "connected" and name not in own_names
-                )
-            )
-            signature = (signature[0], global_state.signature, effective_global)
-            state = _UserConnections(
-                signature=signature, stack=AsyncExitStack(), error_streak=previous_streak,
-                own_names=own_names
-            )
-            state.registries.update(previous_registries)
+            state = self._users.setdefault(user_id, _UserConnections())
             state.registries.add(registry)
-            self._users[user_id] = state
+            state.own_names = {c.name for c in connectors}
+            for name in state.tracked_names() - state.own_names:
+                await self._close_one_user(state, name)
+                state.error_streaks.pop(name, None)
 
-            for name in effective_global:
-                # Only the names this global connector actually owns pool-wide
-                # (see _apply_global_shadowing): registering a shadowed proxy
-                # here would be a no-op in the common case, but if the owner is
-                # excluded from effective_global by a same-name connector of
-                # this user's, the runner-up would silently inherit the name
-                # for this one user while every other user's registry — and
-                # resolve_tool_names — still attribute it to the owner.
-                owned = set(global_state.statuses.get(name, {}).get("tool_names") or ())
-                for proxy in global_state.proxies.get(name, []):
-                    if proxy.name in owned:
-                        _register_scoped(registry, state, proxy, name)
-
-            if not connectors:
-                self._reconcile_user(state)
-                return
-
-            # api-kind connectors need no session/handshake at all — build
-            # their tools straight from the stored row, zero I/O, so a bad
-            # base url or bad credential only surfaces when a tool is
-            # actually called (see _build_api_tools).
-            api_connectors = [c for c in connectors if c.kind == "api"]
-            mcp_connectors = [c for c in connectors if c.kind != "api"]
-            for connector in api_connectors:
-                try:
-                    tools = self._build_api_tools(connector)
-                    state.catalogs[connector.name] = tools
-                except Exception as exc:  # malformed stored `operations`
-                    state.statuses[connector.name] = {"status": "error", "error": str(exc)}
-                    logger.warning("API connector {} failed to build tools: {}", connector.name, exc)
+            connect_now = []
+            for connector in connectors:
+                due = self._due(state, connector)
+                if due is None:
                     continue
-                registered = [t.name for t in tools if _register_scoped(registry, state, t, connector.name)]
-                state.statuses[connector.name] = {
-                    "status": "connected",
-                    "tools": len(registered),
-                    "tool_names": registered,
-                }
-                shadowed = [t.name for t in tools if t.name not in registered]
-                if shadowed:
-                    state.statuses[connector.name]["shadowed_tools"] = shadowed
-
-            # No early-return for an empty `mcp_connectors` here: entering an
-            # AsyncExitStack and asyncio.gather()-ing zero coroutines are both
-            # no-ops, and falling through lets the errored_monotonic stamp
-            # below still run for a user whose connectors are all kind="api"
-            # (an early return here previously skipped it, so an all-api user
-            # with one broken connector never got the error-retry cooldown —
-            # see sync_global's equivalent stamp, which isn't gated this way).
-            await state.stack.__aenter__()
-            for connector in mcp_connectors:
-                own = await state.stack.enter_async_context(AsyncExitStack())
-                state.connector_stacks[connector.id] = (connector.name, own)
-            # Connect all of a user's connectors concurrently, not one at a
-            # time — otherwise N broken/hanging connectors cost N times the
-            # per-connector timeout instead of one timeout period total,
-            # while this method holds the per-user lock throughout.
-            results = await asyncio.gather(
-                *(self._connect_one(state.connector_stacks[c.id][1], c) for c in mcp_connectors)
-            )
-            for connector, session, listed, error in results:
-                if error is not None:
-                    state.statuses[connector.name] = error
-                    logger.warning("MCP connector {} {}", connector.name, error["error"])
-                    continue
-                state.catalogs[connector.name] = []
-                worker = self._start_catalog_worker(connector, session, state, user_id=user_id)
-                registered_names: list[str] = []
-                shadowed_names: list[str] = []
-                for tool in listed.tools:
-                    def mark_reauthorization_required(name: str = connector.name) -> None:
-                        previous = state.statuses.get(name, {})
-                        state.statuses[name] = {
-                            **previous,
-                            "status": "reauthorization_required",
-                            "error": "Authorization expired or was revoked. Reconnect this account.",
-                        }
-
-                    proxy = McpToolProxy(
-                        session,
-                        connector.name,
-                        tool.name,
-                        tool.description or "",
-                        tool.inputSchema or {},
-                        annotations=getattr(tool, "annotations", None),
-                        tool_call_timeout_seconds=self._effective_timeout_seconds(
-                            connector, self.tool_call_timeout_seconds
-                        ),
-                        on_auth_error=mark_reauthorization_required,
-                        on_catalog_error=worker.wake.set,
+                if connector.kind != "api" and due == "background":
+                    self._retry_in_background(
+                        state, connector, self._lock(user_id),
+                        lambda *result, c=connector: self._publish_user(user_id, state, c, *result),
                     )
-                    state.catalogs[connector.name].append(proxy)
-                    if _register_scoped(registry, state, proxy, connector.name):
-                        registered_names.append(proxy.name)
-                    else:
-                        shadowed_names.append(proxy.name)
-                # `tool_names` here are the exact names a skill's instructions
-                # must reference to call this connector's tools (the
-                # `mcp_{connector}_{tool}` prefix, not the server's raw tool
-                # name) — surfaced in the Connectors UI so skill authors don't
-                # have to guess it.
-                state.statuses[connector.name] = {
-                    "status": "connected",
-                    "tools": len(registered_names),
-                    "tool_names": registered_names,
-                }
-                # A name collision drops the tool silently otherwise: the
-                # connector reports "connected" and the model simply never
-                # sees that tool, which looks like the MCP server being broken.
-                # Same field the api branch above sets, for the same reason.
-                if shadowed_names:
-                    state.statuses[connector.name]["shadowed_tools"] = shadowed_names
-                logger.info("MCP connector {} connected with {} tools", connector.name, len(registered_names))
+                    continue
+                await self._close_one_user(state, connector.name)
+                # Before connecting, so an invalidate() that lands meanwhile sticks.
+                state.signatures[connector.name] = _row_signature(connector)
+                if connector.kind == "api":
+                    self._publish_user_api(state, connector)
+                else:
+                    connect_now.append(connector)
+            # Concurrently, so N slow connectors cost one timeout, not N, while
+            # this method holds the per-user lock.
+            for connector, result in await self._connect_all(connect_now):
+                self._publish_user(user_id, state, connector, *result)
             self._reconcile_user(state)
-            # Stamp the failure time so the next sync holds off retrying the
-            # whole set until the cooldown elapses (see sync_tools docstring).
-            if any(s.get("status") == "error" for s in state.statuses.values()):
-                state.errored_monotonic = time.monotonic()
-                state.error_streak += 1
+
+    def _due(self, state: "_UserConnections | _GlobalConnections", connector: Any) -> str | None:
+        """What a sync owes this connector: None (leave it), "now" or "background"."""
+        name = connector.name
+        if state.signatures.get(name) != _row_signature(connector):
+            # An edit reads as "I fixed it", so it does not wait out a backoff.
+            state.error_streaks.pop(name, None)
+            return "now"
+        if name in state.retries:
+            return None
+        if name not in state.statuses:
+            return "now"  # the sync that was connecting it got cancelled
+        status = state.statuses.get(name, {}).get("status")
+        host = state.stacks.get(name)
+        if status == "connected" and host is not None and host.closed:
+            return "background"
+        if status != "error":
+            return None
+        errored_at = state.errored_monotonic.get(name)
+        cooldown = self._backoff_seconds(state.error_streaks.get(name, 0))
+        if errored_at is not None and time.monotonic() - errored_at < cooldown:
+            return None
+        return "background"
+
+    async def _connect_all(self, connectors: list) -> list[tuple[Any, tuple]]:
+        """Connect each connector in its own host: [(connector, (host, session, listed, error))]."""
+        hosts = [SessionHost(c.name) for c in connectors]
+        try:
+            results = await asyncio.gather(*(self._connect_one(h, c) for h, c in zip(hosts, connectors)))
+        except BaseException:
+            # Nothing owns these yet, so a cancelled sync must not leave any open.
+            for host in hosts:
+                host.abort()
+            raise
+        return [(c, (host, *rest)) for host, (c, *rest) in zip(hosts, results)]
+
+    def _retry_in_background(
+        self,
+        state: "_UserConnections | _GlobalConnections",
+        connector: Any,
+        lock: asyncio.Lock,
+        publish: Callable[..., None],
+    ) -> None:
+        """Reconnect one connector without making any caller wait for it."""
+        name = connector.name
+
+        async def run() -> None:
+            host: SessionHost | None = SessionHost(name)
+            try:
+                _, session, listed, error = await self._connect_one(host, connector)
+                async with lock:
+                    # Closed or superseded meanwhile (the closer also cancels us).
+                    if state.retries.get(name) is not asyncio.current_task():
+                        return
+                    del state.retries[name]
+                    signature = state.signatures.get(name)
+                    replaced = self._detach(state, name)
+                    if signature is not None:
+                        # As it is now: an invalidate() during the retry sticks.
+                        state.signatures[name] = signature
+                    publish(host, session, listed, error)
+                    host = None
+                    self._reconcile_after(state)
+                await self._dispose(*replaced)
+            except Exception:
+                logger.exception("MCP connector {} background reconnect failed", name)
+            finally:
+                if host is not None:
+                    host.abort()
+
+        state.retries[name] = asyncio.create_task(run(), name=f"mcp-retry-{name}")
+
+    def _reconcile_after(self, state: "_UserConnections | _GlobalConnections") -> None:
+        """Bring the registries in line with a state that just changed."""
+        if isinstance(state, _UserConnections):
+            self._reconcile_user(state)
+            return
+        _apply_global_shadowing(state)
+        for user_state in self._users.values():
+            self._reconcile_user(user_state)
+
+    @staticmethod
+    def _note_error(state: "_UserConnections | _GlobalConnections", name: str) -> None:
+        state.errored_monotonic[name] = time.monotonic()
+        state.error_streaks[name] = state.error_streaks.get(name, 0) + 1
+
+    def _publish_user_api(self, state: _UserConnections, connector: Any) -> None:
+        """An api-kind connector needs no session: its tools are built straight
+        from the stored row, so a bad base url or credential only surfaces when
+        a tool is called (see _build_api_tools)."""
+        name = connector.name
+        try:
+            state.catalogs[name] = self._build_api_tools(connector)
+        except Exception as exc:  # malformed stored `operations`
+            state.statuses[name] = {"status": "error", "error": str(exc)}
+            self._note_error(state, name)
+            logger.warning("API connector {} failed to build tools: {}", name, exc)
+            return
+        state.error_streaks.pop(name, None)
+        state.statuses[name] = {"status": "connected"}
+
+    def _publish_user(
+        self,
+        user_id: str,
+        state: _UserConnections,
+        connector: Any,
+        host: SessionHost,
+        session: Any,
+        listed: Any,
+        error: dict | None,
+    ) -> None:
+        """Record how one connector's connect attempt ended. The caller
+        reconciles, which registers the tools and fills in the `tools`,
+        `tool_names` and `shadowed_tools` the Connectors UI shows."""
+        name = connector.name
+        state.catalogs.pop(name, None)
+        if error is not None:
+            state.statuses[name] = error
+            if error["status"] == "error":
+                self._note_error(state, name)
             else:
-                state.error_streak = 0
+                state.error_streaks.pop(name, None)
+            logger.warning("MCP connector {} {}", name, error.get("error") or error["status"])
+            return
+        state.error_streaks.pop(name, None)
+        state.stacks[name] = host
+        worker = self._start_catalog_worker(connector, session, state, user_id=user_id)
+
+        def mark_reauthorization_required() -> None:
+            state.statuses[name] = {
+                **state.statuses.get(name, {}),
+                "status": "reauthorization_required",
+                "error": "Authorization expired or was revoked. Reconnect this account.",
+            }
+
+        state.catalogs[name] = [
+            McpToolProxy(
+                session,
+                name,
+                tool.name,
+                tool.description or "",
+                tool.inputSchema or {},
+                annotations=getattr(tool, "annotations", None),
+                tool_call_timeout_seconds=self._effective_timeout_seconds(
+                    connector, self.tool_call_timeout_seconds
+                ),
+                on_auth_error=mark_reauthorization_required,
+                on_catalog_error=worker.wake.set,
+            )
+            for tool in listed.tools
+        ]
+        state.statuses[name] = {"status": "connected"}
+        logger.info("MCP connector {} connected with {} tools", name, len(listed.tools))
+
+    def _detach(self, state: "_UserConnections | _GlobalConnections", name: str) -> tuple:
+        """Forget one connector and return what _dispose still has to close.
+
+        Synchronous, so the state never shows a half-closed connector. The error
+        streak stays: it has to survive a reconnect for the backoff to grow."""
+        for entries in (state.statuses, state.signatures, state.errored_monotonic):
+            entries.pop(name, None)
+        return state.retries.pop(name, None), state.workers.pop(name, None), state.stacks.pop(name, None)
+
+    @staticmethod
+    async def _dispose(
+        retry: asyncio.Task | None, worker: _CatalogWorker | None, host: SessionHost | None
+    ) -> None:
+        """Close what _detach returned. Nothing else refers to it any more, so a
+        cancelled caller must still leave every part told to stop."""
+        if retry is not None:
+            retry.cancel()
+        if worker is not None and worker.task is not None:
+            worker.task.cancel()
+        try:
+            if retry is not None:
+                await asyncio.wait({retry})
+            if worker is not None:
+                await worker.stop()
+            if host is not None:
+                await host.aclose()
+        finally:
+            if host is not None and not host.closed:
+                host.abort()
+
+    async def _close_one_user(self, state: _UserConnections, name: str) -> None:
+        """Close one of the user's sessions and unregister its tools."""
+        leftovers = self._detach(state, name)
+        state.catalogs.pop(name, None)
+        self._reconcile_user(state)
+        await self._dispose(*leftovers)
 
     def _build_api_tools(self, connector, *, connector_ref: Callable[[], Any] | None = None) -> list[Tool]:
         """Build a kind="api" connector's tools straight from its stored
@@ -1309,16 +1346,15 @@ class ConnectorManager:
             for operation in connector.operations or []
         ]
 
-    async def _connect_one(self, stack: AsyncExitStack, connector) -> tuple[Any, Any, Any, dict | None]:
-        """Connect+list one connector under its own timeout. Never raises —
-        returns (connector, session, listed, error_status), so callers can
-        run several of these concurrently (via asyncio.gather) and still
-        tell which ones failed."""
+    async def _connect_one(self, host: SessionHost, connector) -> tuple[Any, Any, Any, dict | None]:
+        """Connect+list one connector under its own timeout. Raises only when the
+        caller is cancelled; otherwise returns (connector, session, listed,
+        error_status), so callers can run several of these concurrently (via
+        asyncio.gather) and still tell which ones failed."""
         timeout = self._effective_timeout_seconds(connector, self.connect_timeout_seconds)
         try:
-            session, listed = await asyncio.wait_for(
-                self._connect_and_list(stack, connector),
-                timeout=timeout,
+            session, listed = await host.open(
+                lambda stack: self._connect_and_list(stack, connector), timeout
             )
             return connector, session, listed, None
         except TimeoutError:
@@ -1329,60 +1365,25 @@ class ConnectorManager:
             # distinct status (never "error") so sync_tools does not enter the
             # error backoff and the UI can offer Connect/Reconnect.
             return connector, None, None, dict(_AUTH_STATUSES[exc.status])
-        except asyncio.CancelledError:
-            # A broken connector's handshake fails deep inside the MCP SDK's
-            # anyio internals (e.g. a DNS error becomes "Attempted to exit
-            # cancel scope in a different task than it was entered in" because
-            # the client's contexts are held across tasks in a shared stack),
-            # which surfaces as a CancelledError on THIS gather-spawned child
-            # task — with our own wait_for timeout as another source.
-            # CancelledError is a BaseException, so the `except Exception`
-            # below misses it; left unhandled it escapes gather() →
-            # sync_tools() → warm_connectors()'s `except Exception` and
-            # surfaces as a 500 on the /connectors listing (and would abort a
-            # chat turn). uncancel() clears this child task's spurious
-            # cancellation so it doesn't leak, and we report the connector as
-            # errored. A genuine cancellation of the PARENT sync task is
-            # unaffected: it is awaiting gather(), so its own CancelledError
-            # still fires there regardless of what this child returns.
-            task = asyncio.current_task()
-            if task is not None:
-                task.uncancel()
-            message = f"failed connecting (within {timeout}s budget)"
-            return connector, None, None, {"status": "error", "error": message}
         except Exception as exc:
-            message = _redact_secrets(str(exc), connector)[:300]
+            message = _redact_secrets(str(exc) or type(exc).__name__, connector)[:300]
             return connector, None, None, {"status": "error", "error": message}
 
     async def _connect_and_list(self, stack: AsyncExitStack, connector) -> tuple[Any, Any]:
         auth = self._bearer_auth(connector)
+        if auth is not None:
+            # The SDK surfaces a 401 during the handshake as whatever its task
+            # group happened to die of (an HTTPStatusError, a closed stream), so
+            # the auth object, which saw the challenge itself, is the authority
+            # on what happened. Pushed first, so it runs last: by then the SDK's
+            # own scopes have unwound, and a CancelledError is a real one.
+            def report_auth_outcome(_type: Any, exc: BaseException | None, _tb: Any) -> None:
+                if auth.outcome is not None and isinstance(exc, Exception):
+                    raise auth.outcome from exc
 
-        async def connect_and_list() -> tuple[Any, Any]:
-            session = await self._connect(stack, connector, auth)
-            return session, await self._list_catalog(session)
-
-        if auth is None:
-            return await connect_and_list()
-        # The SDK surfaces a 401 during the handshake as whatever its task
-        # group happened to die of (an HTTPStatusError, a cancel-scope
-        # CancelledError, a closed stream), so the auth object, which saw the
-        # challenge itself, is the authority on what happened. The handshake
-        # runs in its own task so the SDK's cancellation stays inside it: a
-        # cancel request on THIS task is a real one (the connect timeout,
-        # shutdown) and must propagate rather than become an auth status.
-        task = asyncio.current_task()
-        cancels_before = task.cancelling() if task is not None else 0
-        attempt = asyncio.ensure_future(connect_and_list())
-        try:
-            return await attempt
-        except (Exception, asyncio.CancelledError) as exc:
-            if task is not None and task.cancelling() > cancels_before:
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                raise asyncio.CancelledError() from exc
-            if auth.outcome is not None:
-                raise auth.outcome from exc
-            raise
+            stack.push(report_auth_outcome)
+        session = await self._connect(stack, connector, auth)
+        return session, await self._list_catalog(session)
 
     def _bearer_auth(self, connector):
         """The OAuth auth for a per-user http MCP connector, or None. Never for
@@ -1482,7 +1483,9 @@ class ConnectorManager:
         state = self._users.pop(user_id, None)
         if state is None:
             return
-        await asyncio.gather(*(w.stop() for w in state.workers.values()))
+        leftovers = [self._detach(state, name) for name in state.tracked_names()]
+        # Every registry these tools were mirrored into, not just the caller's:
+        # a torn-down session leaves its proxies callable until they are gone.
         targets = set(state.registries)
         if registry is not None:
             targets.add(registry)
@@ -1490,31 +1493,20 @@ class ConnectorManager:
             for tool in state.tools:
                 if target.get_registered(tool.name) is tool:
                     target.unregister(tool.name)
-        if state.stack is not None:
-            try:
-                await state.stack.aclose()
-            except asyncio.CancelledError:
-                # Same cross-task anyio hazard as _connect_one: tearing down a
-                # (possibly half-entered) MCP client context that was entered
-                # on a different task can surface as a CancelledError — a
-                # BaseException the `except Exception` below would miss, so it
-                # would escape _close_user → sync_tools → the /connectors
-                # endpoint as a 500. Absorb this task's spurious cancellation
-                # (uncancel) and move on; a genuine cancellation of the caller
-                # still fires at its own next await. See _connect_one.
-                task = asyncio.current_task()
-                if task is not None:
-                    task.uncancel()
-                logger.debug("MCP stack close for {} cancelled across tasks; ignored", user_id)
-            except Exception:
-                # MCP SDK cancel-scope cleanup can be noisy across tasks; harmless.
-                logger.debug("MCP stack close for {} raised; ignored", user_id)
+        try:
+            await asyncio.gather(*(self._dispose(*items) for items in leftovers))
+        finally:
+            for _retry, _worker, host in leftovers:
+                if host is not None and not host.closed:
+                    host.abort()
 
     async def invalidate(self, user_id: str) -> None:
         """Force reconnect on next sync (config changed)."""
         state = self._users.get(user_id)
         if state is not None:
-            state.signature = ()
+            # Marked stale rather than dropped: close_deauthorized still has to
+            # find a live session by its connector id.
+            state.signatures = {name: (sig[0], "") for name, sig in state.signatures.items()}
 
     async def close_deauthorized(self, user_id: str, connector_id: str) -> None:
         """Close the live session of one connector whose OAuth grant was just
@@ -1523,26 +1515,14 @@ class ConnectorManager:
         new grant's sync reconnects it."""
         async with self._lock(user_id):
             state = self._users.get(user_id)
-            entry = state.connector_stacks.pop(connector_id, None) if state is not None else None
-            if entry is None:
+            signatures = state.signatures if state is not None else {}
+            name = next((n for n, signature in signatures.items() if signature[0] == connector_id), None)
+            if name is None:
                 return
-            name, stack = entry
-            worker = state.workers.pop(name, None)
-            if worker is not None:
-                await worker.stop()
-            state.catalogs.pop(name, None)
+            signature = signatures[name]
+            await self._close_one_user(state, name)
+            state.signatures[name] = signature
             state.statuses[name] = dict(_AUTH_STATUSES[McpAuthorizationNeeded.status])
-            self._reconcile_user(state)
-            try:
-                await stack.aclose()
-            except asyncio.CancelledError:
-                # The cross-task anyio hazard _close_user describes.
-                task = asyncio.current_task()
-                if task is not None:
-                    task.uncancel()
-                logger.debug("MCP stack close for {} cancelled across tasks; ignored", name)
-            except Exception:
-                logger.debug("MCP stack close for {} raised; ignored", name)
 
     async def disconnect_user(self, user_id: str) -> None:
         """Immediately close live sessions and remove their tool proxies."""
@@ -1605,163 +1585,106 @@ class ConnectorManager:
                 # otherwise this dict grows without bound over a long uptime.
                 state.error_streaks.pop(stale_name, None)
 
-            to_reconnect = []
+            connect_now = []
             for connector in connectors:
-                connector_signature = (connector.id, connector.updated_at.isoformat())
-                had_error = state.statuses.get(connector.name, {}).get("status") == "error"
-                errored_at = state.errored_monotonic.get(connector.name)
-                within_error_cooldown = (
-                    had_error
-                    and errored_at is not None
-                    and (time.monotonic() - errored_at)
-                    < self._backoff_seconds(state.error_streaks.get(connector.name, 0))
-                )
-                if state.signatures.get(connector.name) == connector_signature and (
-                    not had_error or within_error_cooldown
-                ):
-                    continue  # unchanged and healthy (or still cooling down) — leave it running
-                if state.signatures.get(connector.name) != connector_signature:
-                    # Config changed — an admin edited it, so restart the
-                    # backoff rather than making the fix wait out an already
-                    # multiplied cooldown.
-                    state.error_streaks.pop(connector.name, None)
-                await self._close_one_global(state, connector.name)
-                to_reconnect.append(connector)
-
-            if to_reconnect:
-                # api-kind connectors need no session/stack at all — build
-                # their tools straight from the stored row (zero I/O) and
-                # register them into `proxies` directly; `stacks`/`sessions`
-                # simply never get an entry for these names (the .pop(name,
-                # None) cleanup calls elsewhere already tolerate that).
-                api_reconnect = [c for c in to_reconnect if c.kind == "api"]
-                mcp_reconnect = [c for c in to_reconnect if c.kind != "api"]
-
-                for connector in api_reconnect:
-                    state.signatures[connector.name] = (connector.id, connector.updated_at.isoformat())
-                    # Published before the tools are built so connector_ref
-                    # resolves from the very first call.
-                    state.rows[connector.name] = connector
-                    try:
-                        tools = self._build_api_tools(
-                            connector,
-                            connector_ref=(lambda name=connector.name: state.rows.get(name)),
-                        )
-                    except Exception as exc:  # malformed stored `operations`
-                        # Isolated exactly like a failed MCP connect: this one
-                        # connector goes to "error", every other connector in
-                        # the shared global pool keeps working.
-                        state.statuses[connector.name] = {"status": "error", "error": str(exc)}
-                        state.errored_monotonic[connector.name] = time.monotonic()
-                        state.error_streaks[connector.name] = state.error_streaks.get(connector.name, 0) + 1
-                        logger.warning("API connector {} failed to build tools: {}", connector.name, exc)
-                        continue
-                    state.proxies[connector.name] = tools
-                    # tools/tool_names are provisional; _apply_global_shadowing
-                    # below has the final say once the whole pool is rebuilt.
-                    state.statuses[connector.name] = {
-                        "status": "connected",
-                        "tools": len(tools),
-                        "tool_names": [t.name for t in tools],
-                    }
-                    state.errored_monotonic.pop(connector.name, None)
-                    state.error_streaks.pop(connector.name, None)
-                    logger.info("API connector {} registered with {} operations", connector.name, len(tools))
-
-                stacks = {c.name: AsyncExitStack() for c in mcp_reconnect}
-                for c in mcp_reconnect:
-                    state.stacks[c.name] = stacks[c.name]
-                    state.signatures[c.name] = (c.id, c.updated_at.isoformat())
-                    await stacks[c.name].__aenter__()
-                # Connect the connectors that actually changed concurrently, not
-                # one at a time — same rationale as sync_tools' own gather over a
-                # user's connectors: N broken/hanging ones should cost one
-                # timeout period total, not N of them, while still only ever
-                # touching the sessions that actually need to change.
-                results = await asyncio.gather(*(self._connect_one(stacks[c.name], c) for c in mcp_reconnect))
-                for connector, session, listed, error in results:
-                    if error is not None:
-                        state.statuses[connector.name] = error
-                        state.errored_monotonic[connector.name] = time.monotonic()
-                        state.error_streaks[connector.name] = state.error_streaks.get(connector.name, 0) + 1
-                        logger.warning("MCP global connector {} {}", connector.name, error["error"])
-                        continue
-                    state.errored_monotonic.pop(connector.name, None)
-                    state.error_streaks.pop(connector.name, None)
-                    worker = self._start_catalog_worker(connector, session, state)
-                    proxies = [
-                        McpToolProxy(
-                            session,
-                            connector.name,
-                            tool.name,
-                            tool.description or "",
-                            tool.inputSchema or {},
-                            annotations=getattr(tool, "annotations", None),
-                            tool_call_timeout_seconds=self._effective_timeout_seconds(
-                                connector, self.tool_call_timeout_seconds
-                            ),
-                            # See McpToolProxy.__init__: makes an already-
-                            # registered (possibly stale) proxy in some other
-                            # user's registry transparently follow this
-                            # connector's session if it's later torn down and
-                            # rebuilt, instead of erroring against a dead one.
-                            session_ref=(lambda name=connector.name: state.sessions.get(name)),
-                            on_catalog_error=worker.wake.set,
-                        )
-                        for tool in listed.tools
-                    ]
-                    state.sessions[connector.name] = session
-                    state.proxies[connector.name] = proxies
-                    state.statuses[connector.name] = {
-                        "status": "connected",
-                        "tools": len(proxies),
-                        "tool_names": [p.name for p in proxies],
-                    }
-                    logger.info(
-                        "MCP global connector {} connected with {} tools", connector.name, len(proxies)
+                due = self._due(state, connector)
+                if due is None:
+                    continue
+                if connector.kind != "api" and due == "background":
+                    self._retry_in_background(
+                        state, connector, self._global_lock,
+                        lambda *result, c=connector: self._publish_global(state, c, *result),
                     )
+                    continue
+                await self._close_one_global(state, connector.name)
+                # Before connecting, so an invalidate() that lands meanwhile sticks.
+                state.signatures[connector.name] = _row_signature(connector)
+                if connector.kind == "api":
+                    self._publish_global_api(state, connector)
+                else:
+                    connect_now.append(connector)
+            for connector, result in await self._connect_all(connect_now):
+                self._publish_global(state, connector, *result)
 
-            # Unconditional, not gated on `to_reconnect`: removing a connector
+            # Unconditional, not only after a reconnect: removing a connector
             # (handled above, before the diff) frees tool names that a
             # still-running one may now own.
-            _apply_global_shadowing(state)
-            for user_state in self._users.values():
-                self._reconcile_user(user_state)
+            self._reconcile_after(state)
 
             state.signature = tuple(sorted((c.id, c.updated_at.isoformat()) for c in connectors))
             state.synced_once = True
 
+    def _publish_global_api(self, state: "_GlobalConnections", connector: Any) -> None:
+        name = connector.name
+        # Published before the tools are built so connector_ref resolves from
+        # the very first call.
+        state.rows[name] = connector
+        try:
+            state.proxies[name] = self._build_api_tools(connector, connector_ref=lambda: state.rows.get(name))
+        except Exception as exc:  # malformed stored `operations`
+            state.statuses[name] = {"status": "error", "error": str(exc)}
+            self._note_error(state, name)
+            logger.warning("API connector {} failed to build tools: {}", name, exc)
+            return
+        state.error_streaks.pop(name, None)
+        # _apply_global_shadowing fills in the tool names it actually owns.
+        state.statuses[name] = {"status": "connected"}
+        logger.info("API connector {} registered with {} operations", name, len(state.proxies[name]))
+
+    def _publish_global(
+        self,
+        state: "_GlobalConnections",
+        connector: Any,
+        host: SessionHost,
+        session: Any,
+        listed: Any,
+        error: dict | None,
+    ) -> None:
+        """The shared pool's version of _publish_user."""
+        name = connector.name
+        state.sessions.pop(name, None)
+        state.proxies.pop(name, None)
+        if error is not None:
+            state.statuses[name] = error
+            self._note_error(state, name)
+            logger.warning("MCP global connector {} {}", name, error["error"])
+            return
+        state.error_streaks.pop(name, None)
+        state.stacks[name] = host
+        state.sessions[name] = session
+        worker = self._start_catalog_worker(connector, session, state)
+        state.proxies[name] = [
+            McpToolProxy(
+                session,
+                name,
+                tool.name,
+                tool.description or "",
+                tool.inputSchema or {},
+                annotations=getattr(tool, "annotations", None),
+                tool_call_timeout_seconds=self._effective_timeout_seconds(
+                    connector, self.tool_call_timeout_seconds
+                ),
+                # See McpToolProxy.__init__: lets a proxy already registered in
+                # some user's registry follow this connector to a new session.
+                session_ref=lambda: state.sessions.get(name),
+                on_catalog_error=worker.wake.set,
+            )
+            for tool in listed.tools
+        ]
+        state.statuses[name] = {"status": "connected"}
+        logger.info("MCP global connector {} connected with {} tools", name, len(listed.tools))
+
     async def _close_one_global(self, state: "_GlobalConnections", name: str) -> None:
         """Close one global session and reconcile its tools in user registries."""
-        worker = state.workers.pop(name, None)
-        if worker is not None:
-            await worker.stop()
-        stack = state.stacks.pop(name, None)
+        leftovers = self._detach(state, name)
         state.sessions.pop(name, None)
         # Dropped BEFORE any await below, so an api tool still registered in
         # some user's registry starts refusing calls the moment the connector
         # is disabled or deleted, rather than at that user's next sync_tools.
         state.rows.pop(name, None)
         state.proxies.pop(name, None)
-        state.statuses.pop(name, None)
-        state.signatures.pop(name, None)
-        state.errored_monotonic.pop(name, None)
-        _apply_global_shadowing(state)
-        for user_state in self._users.values():
-            self._reconcile_user(user_state)
-        if stack is None:
-            return
-        try:
-            await stack.aclose()
-        except asyncio.CancelledError:
-            # See _connect_one/_close_user for why this cross-task anyio
-            # hazard needs an explicit uncancel() instead of propagating.
-            task = asyncio.current_task()
-            if task is not None:
-                task.uncancel()
-            logger.debug("Global MCP stack close for {} cancelled across tasks; ignored", name)
-        except Exception:
-            logger.debug("Global MCP stack close for {} raised; ignored", name)
+        self._reconcile_after(state)
+        await self._dispose(*leftovers)
 
     async def close_global(self, name: str, connector_id: str | None = None) -> None:
         """Immediately tear down one global connector's live session, rather

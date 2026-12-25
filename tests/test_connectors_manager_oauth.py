@@ -18,6 +18,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from claw.auth.mcp_oauth import McpAuthorizationNeeded, McpOAuth
 from claw.auth.mcp_oauth_discovery import BearerChallenge, FailureReason, Grant, MetadataDocClientRef
 from claw.core.connectors import ConnectorManager, _redact_secrets, _requires_oauth_reauthorization
+from claw.core.mcp_session import SessionHost
 from claw.db.stores import ConnectorStore, McpAuthStore, UserStore
 from claw.security.crypto import SecretBox
 from claw.tools.registry import ToolRegistry
@@ -116,8 +117,8 @@ async def test_a_challenge_without_a_grant_is_needs_authorization_not_an_error(d
 
     await w.mgr.sync_tools(w.user.id, registry)
     state = w.mgr._users[w.user.id]
-    assert state.error_streak == 0
-    assert state.errored_monotonic is None
+    assert state.error_streaks == {}
+    assert state.errored_monotonic == {}
     assert len(w.fake.attempts) == 1
 
 
@@ -132,7 +133,7 @@ async def test_a_failed_grant_is_reauthorization_required_without_dialling(db_fa
     status = (await w.mgr.status(w.user.id))["remote"]
     assert status["status"] == "reauthorization_required"
     assert server.seen == []
-    assert w.mgr._users[w.user.id].error_streak == 0
+    assert w.mgr._users[w.user.id].error_streaks == {}
 
 
 async def test_a_grant_puts_the_token_on_the_handshake(db_factory, monkeypatch):
@@ -206,8 +207,7 @@ async def test_a_connect_timeout_after_a_challenge_is_reported_as_a_timeout(db_f
     w.mgr.connect_timeout_seconds = 0.05
     monkeypatch.setattr(ConnectorManager, "_connect", _hangs_after_a_challenge)
 
-    async with AsyncExitStack() as stack:
-        _, _, _, status = await w.mgr._connect_one(stack, w.connector)
+    _, _, _, status = await w.mgr._connect_one(SessionHost("remote"), w.connector)
 
     assert status["status"] == "error"
     assert "timed out" in status["error"]

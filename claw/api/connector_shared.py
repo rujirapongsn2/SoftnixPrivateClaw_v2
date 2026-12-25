@@ -171,7 +171,13 @@ def connector_global_summary(c, status: dict | None = None) -> dict:
     """Redacted view for regular users (GET /api/connectors/global) and skill
     authors: no command/url/env/operations. Unlike connector_row's callers,
     which are always the connector's owner, a regular user viewing a global
-    connector is never its owner, so secrets must never be included here."""
+    connector is never its owner, so secrets must never be included here.
+
+    The error text is replaced for the same reason: a connection failure names
+    the url it failed on, which may be a host inside the operator's network."""
+    runtime = dict(status or {"status": "not_connected"})
+    if runtime.get("error"):
+        runtime["error"] = "This connector is unavailable. Contact your administrator."
     return {
         "id": c.id,
         "name": c.name,
@@ -179,7 +185,7 @@ def connector_global_summary(c, status: dict | None = None) -> dict:
         "kind": c.kind,
         "transport": c.transport,
         "enabled": c.enabled,
-        "runtime": status or {"status": "not_connected"},
+        "runtime": runtime,
     }
 
 
