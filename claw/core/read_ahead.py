@@ -11,9 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from loguru import logger
-
-from claw.core.tool_errors import is_control_flow
+from claw.core.tool_errors import Category, SideEffect, is_control_flow, tool_failure
 from claw.jobs.research import deferred_sources, record_source
 from claw.providers.base import ToolCall
 from claw.tools.registry import ToolRegistry
@@ -21,6 +19,7 @@ from claw.tools.registry import ToolRegistry
 
 @dataclass
 class _Started:
+    name: str
     args: dict[str, Any]
     refusal: str | None
     task: asyncio.Task[str] | None
@@ -90,7 +89,7 @@ class ReadAhead:
         task = None
         if refusal is None:
             task = asyncio.create_task(self._run(call.name, args, deadline, sources), name=f"read-ahead-{call.name}")
-        self._started[call.id] = _Started(args, refusal, task, sources)
+        self._started[call.id] = _Started(call.name, args, refusal, task, sources)
 
     async def _run(self, name: str, args: dict[str, Any], deadline: float | None, sources: list) -> str:
         deferred_sources.set(sources)
@@ -112,8 +111,16 @@ class ReadAhead:
         except Exception as exc:
             if is_control_flow(exc):
                 raise
-            # The page was fetched, so the model still gets it.
-            logger.warning("Could not save the source of a fetched page: {}", type(exc).__name__)
+            # As when the page is fetched on its own: the model has to know,
+            # because an answer citing an unsaved source fails its evidence check.
+            return tool_failure(
+                started.name,
+                Category.EXECUTION_FAILED,
+                "The page was fetched, but it could not be saved as a source. Fetch it again.",
+                side_effect=SideEffect.NONE,
+                retryable=True,
+                exc=exc,
+            )
         return result
 
     def done(self, call_id: str) -> None:

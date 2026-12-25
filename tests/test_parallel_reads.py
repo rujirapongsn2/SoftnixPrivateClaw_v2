@@ -202,7 +202,7 @@ async def test_fetched_sources_are_saved_one_at_a_time_with_the_turns_own_checkp
     assert list(state.state["research_sources"]) == ["https://a", "https://b", "https://c"]
 
 
-async def test_a_page_is_still_delivered_when_its_source_cannot_be_saved():
+async def test_the_model_is_told_when_a_fetched_source_cannot_be_saved():
     class _Fetch(_Tool):
         async def execute(self, q: str = "", **_):
             await record_source(f"https://{q}", "text", 200)
@@ -219,7 +219,8 @@ async def test_a_page_is_still_delivered_when_its_source_cannot_be_saved():
         outcome = await _run(loop)
     finally:
         foreground_accounting.reset(token)
-    assert [c for _, c in _results(outcome)] == ["page a", "page b"]
+    contents = [c for _, c in _results(outcome)]
+    assert all(c.startswith("Error") and "Fetch it again" in c for c in contents) and len(contents) == 2
     assert outcome.final_content == "done"
 
 
