@@ -2791,7 +2791,7 @@ class UsageStore:
         `count_plan_turn=False`.
 
         `metrics` carries the turn's shape (iterations, tool_calls, ttft_ms,
-        duration_ms) onto the raw row only — the daily rollup stays a pure cost
+        duration_ms, and the TurnTimings fields) onto the raw row only — the daily rollup stays a pure cost
         table, since averaging latency across a day×user×model bucket would
         lose the distribution that makes the number worth having."""
         prompt = int(usage.get("prompt_tokens", 0) or 0)
@@ -2826,6 +2826,11 @@ class UsageStore:
                             tool_calls=int(shape.get("tool_calls", 0) or 0),
                             ttft_ms=int(shape.get("ttft_ms", 0) or 0),
                             duration_ms=int(shape.get("duration_ms", 0) or 0),
+                            setup_ms=int(shape.get("setup_ms", 0) or 0),
+                            connector_sync_ms=int(shape.get("connector_sync_ms", 0) or 0),
+                            model_ms=int(shape.get("model_ms", 0) or 0),
+                            tool_ms=int(shape.get("tool_ms", 0) or 0),
+                            confirm_ms=int(shape.get("confirm_ms", 0) or 0),
                         )
                     )
                     res = await db.execute(

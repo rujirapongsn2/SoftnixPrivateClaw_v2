@@ -574,6 +574,13 @@ class UsageRecord(Base):
     tool_calls: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     ttft_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    # Where that time went (see TurnTimings). `duration_ms` starts at the agent
+    # loop, so `setup_ms` is extra wait on top of it, not a slice of it.
+    setup_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    connector_sync_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    model_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    tool_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    confirm_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
