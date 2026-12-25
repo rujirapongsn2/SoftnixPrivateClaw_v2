@@ -10,6 +10,7 @@ _MAX_CHARS = 6000
 
 class SearchKnowledgeTool(Tool):
     name = "search_knowledge"
+    parallel_safe = True
     description = (
         "Search the user's knowledge bases (their uploaded documents) for passages "
         "relevant to a question, and answer from them. Call this whenever the user asks "

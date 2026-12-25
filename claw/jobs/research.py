@@ -1,8 +1,13 @@
 """Research evidence: fetched-source provenance, not a claim of factual truth."""
 import hashlib
 import re
+from contextvars import ContextVar
 
 from claw.jobs.provider import source_context
+
+# Set while a fetch overlaps with other work: sources are collected here for the
+# agent loop to record, instead of being written to the job's state from the side.
+deferred_sources: ContextVar[list | None] = ContextVar('deferred_research_sources', default=None)
 
 
 def is_multistep_research(content):
@@ -18,6 +23,10 @@ def cached_source(url):
 async def record_source(url, text, status):
     ctx = source_context()
     if ctx is None or not 200 <= status < 300 or not text.strip():
+        return
+    deferred = deferred_sources.get()
+    if deferred is not None:
+        deferred.append((url, text, status))
         return
     sources = dict(ctx.state.get('research_sources', {}))
     if url not in sources and len(sources) >= 100:

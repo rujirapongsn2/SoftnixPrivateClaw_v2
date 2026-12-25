@@ -558,6 +558,7 @@ class ClawAgent:
             arg_guard=self._guard_tool_args if policy is not None else None,
             workspace=workspace,
             max_turn_seconds=settings.llm.max_turn_seconds,
+            max_parallel_reads=settings.llm.max_parallel_reads,
             snapshot_max_files=settings.workspace.snapshot_max_files,
             max_connector_tool_chars=settings.llm.max_connector_tool_chars,
         )

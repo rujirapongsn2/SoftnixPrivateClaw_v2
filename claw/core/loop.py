@@ -27,7 +27,8 @@ from claw.core.events import (
     ToolProgress,
     ToolStarted,
 )
-from claw.providers.base import ChatResult, LLMProvider, ProviderError, TextDelta, ThinkingDelta
+from claw.core.read_ahead import ReadAhead
+from claw.providers.base import ChatResult, LLMProvider, ProviderError, TextDelta, ThinkingDelta, ToolCall
 from claw.core.tool_errors import (
     TurnFailures,
     call_identity,
@@ -532,6 +533,7 @@ class AgentLoop:
         max_recovery_output_tokens: int | None = None,
         snapshot_max_files: int = _DEFAULT_SNAPSHOT_MAX_FILES,
         max_connector_tool_chars: int = 0,
+        max_parallel_reads: int = 1,
     ):
         self.provider = provider
         self.tools = tools
@@ -546,6 +548,7 @@ class AgentLoop:
         self.workspace = workspace
         self.snapshot_max_files = snapshot_max_files
         self.max_connector_tool_chars = max_connector_tool_chars
+        self.max_parallel_reads = max_parallel_reads
 
     async def run_turn(
         self, turn_id: str, messages: list[dict[str, Any]], emit: Emit, *args: Any, **kwargs: Any
@@ -555,16 +558,18 @@ class AgentLoop:
         However the turn ends, every tool call it started is finished exactly
         once on `emit`.
         """
-        return await settle_tool_calls(
-            ToolFinished, turn_id, emit,
-            lambda ledger: self._run_turn(turn_id, messages, ledger, *args, **kwargs),
-        )
+        async with ReadAhead(self.tools, self.max_parallel_reads) as ahead:
+            return await settle_tool_calls(
+                ToolFinished, turn_id, emit,
+                lambda ledger: self._run_turn(turn_id, messages, ledger, ahead, *args, **kwargs),
+            )
 
     async def _run_turn(
         self,
         turn_id: str,
         messages: list[dict[str, Any]],
         emit: Emit,
+        ahead: ReadAhead,
         model: str | None = None,
         api_key: str | None = None,
         api_base: str | None = None,
@@ -1012,12 +1017,41 @@ class AgentLoop:
                     ],
                 }
             )
-            for tc in result.tool_calls:
+
+            def may_overlap(call: ToolCall) -> bool:
+                # Any call a gate below would answer itself, or judge by what
+                # ran just before it, is left to take its turn.
+                return (
+                    resume_pending_call is None
+                    and (allowed_tools is None or call.name in allowed_tools)
+                    and call.name not in UNSAFE_TOOLS
+                    and _call_signature(call.name, call.arguments) != last_signature
+                    and call_identity(call.name, call.arguments) not in successful_tool_results
+                    and failures.refused_repeat(call.name, call.arguments) is None
+                )
+
+            for index, tc in enumerate(result.tool_calls):
+                if tc.id not in ahead:
+                    for call in ahead.batch(
+                        result.tool_calls[index:], lambda c: call_identity(c.name, c.arguments), may_overlap
+                    ):
+                        guarded, refused = (
+                            guard_arguments(self.arg_guard, call.name, call.arguments)
+                            if self.arg_guard is not None
+                            else (call.arguments, None)
+                        )
+                        ahead.start(
+                            call, guarded, refused,
+                            started + self.max_turn_seconds if self.max_turn_seconds > 0 else None,
+                        )
+                in_flight = tc.id in ahead
                 tool_call_count += 1
                 tool_executed = False
                 exec_snapshot: _Snapshot | None = None
                 after_exec: _Snapshot | None = None
                 args_preview = _args_preview(tc.arguments)
+                # Shown when the loop gets here even if already running: a turn
+                # that leaves early must not show reads nobody asked about as failed.
                 emit(ToolStarted(turn_id=turn_id, tool=tc.name, args_preview=args_preview, call_id=tc.id))
                 logger.info("Tool call: {}({})", tc.name, args_preview)
                 args = tc.arguments
@@ -1104,6 +1138,8 @@ class AgentLoop:
                         )
                     if block_message is not None:
                         refusal = f"Error: {block_message}"
+                    elif in_flight:
+                        args, refusal = ahead.guarded(tc.id)
                     elif self.arg_guard is not None:
                         args, refusal = guard_arguments(self.arg_guard, tc.name, tc.arguments)
                     if refusal is not None:
@@ -1156,11 +1192,15 @@ class AgentLoop:
                             )
                         tool_executed = True
                         with timings.measure("tool_ms"):
-                            tool_result = await self.tools.execute(
-                                tc.name, args, progress=_progress, deadline=turn_deadline
-                            )
+                            if in_flight:
+                                tool_result = await ahead.result(tc.id)
+                            else:
+                                tool_result = await self.tools.execute(
+                                    tc.name, args, progress=_progress, deadline=turn_deadline
+                                )
                         if not tool_result.startswith("Error"):
                             successful_tool_results[replay_signature] = tool_result
+                ahead.done(tc.id)
                 failures.record(
                     tc.name, tc.arguments, tool_result,
                     idempotent=getattr(self.tools.get(tc.name), "idempotent", False),
