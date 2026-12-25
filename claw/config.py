@@ -45,6 +45,11 @@ class LLMSettings(BaseModel):
     auto_continue_turns: bool = True
     # Token budget for the assembled prompt (input side).
     max_context_tokens: int = 60_000
+    # Connector tool definitions are re-sent on every model call. Past this many
+    # characters in total, the largest connectors are listed by tool name only
+    # and the model loads what it needs (claw/core/tool_offer.py). 0 always
+    # sends everything.
+    max_connector_tool_chars: int = Field(default=40_000, ge=0)
 
 
 class BrowserSettings(BaseModel):

@@ -35,6 +35,8 @@ class LLMSettings(BaseModel):
     max_turn_seconds: float = 600
     # Token budget for the assembled prompt (input side).
     max_context_tokens: int = 60_000
+    # Same setting as claw/config.py; see claw/core/tool_offer.py.
+    max_connector_tool_chars: int = Field(default=40_000, ge=0)
 
 
 class BrowserSettings(BaseModel):

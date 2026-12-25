@@ -10,6 +10,7 @@ from typing import Any
 import json_repair
 from loguru import logger
 
+from claw.providers.base import unlisted_tool_names
 from sbot.providers.base import (
     ChatResult,
     LLMProvider,
@@ -337,6 +338,8 @@ class LiteLLMProvider(LLMProvider):
             kwargs["tool_choice"] = "auto"
 
         valid_names = _tool_names(tools)
+        if valid_names:
+            valid_names |= unlisted_tool_names.get()
         content_parts: list[str] = []
         # Streaming gate for the text tool-call fallback: while a leading blob
         # might be a text-encoded tool call we withhold deltas (`hold`), only

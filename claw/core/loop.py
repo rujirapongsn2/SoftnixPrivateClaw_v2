@@ -35,6 +35,7 @@ from claw.core.tool_errors import (
     settle_tool_calls,
     with_bookkeeping_failure,
 )
+from claw.core.tool_offer import ToolOffer
 from claw.core.turn_context import TurnTimings
 from claw.providers.registry import context_window, output_window
 from claw.tools.registry import ToolRegistry
@@ -530,6 +531,7 @@ class AgentLoop:
         max_turn_seconds: float = 600,
         max_recovery_output_tokens: int | None = None,
         snapshot_max_files: int = _DEFAULT_SNAPSHOT_MAX_FILES,
+        max_connector_tool_chars: int = 0,
     ):
         self.provider = provider
         self.tools = tools
@@ -543,6 +545,7 @@ class AgentLoop:
         self.arg_guard = arg_guard
         self.workspace = workspace
         self.snapshot_max_files = snapshot_max_files
+        self.max_connector_tool_chars = max_connector_tool_chars
 
     async def run_turn(
         self, turn_id: str, messages: list[dict[str, Any]], emit: Emit, *args: Any, **kwargs: Any
@@ -602,6 +605,11 @@ class AgentLoop:
         working = [*messages, *(resume_messages or [])]
         if allowed_tools is not None:
             tool_names = set(allowed_tools) if tool_names is None else tool_names & allowed_tools
+        # An untrusted caller gets exactly its allowed tools, with no way to ask for more.
+        offer = ToolOffer(
+            self.tools, working,
+            max_connector_chars=self.max_connector_tool_chars if allowed_tools is None else 0,
+        )
         base_len = len(working)
         usage_total: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         effective_model = model or self.model
@@ -679,13 +687,13 @@ class AgentLoop:
                     break
             iterations += 1
             result: ChatResult | None = None
-            definitions = self.tools.get_definitions(tool_names)
-            prompt = _prompt_messages(working, base_len, sent_results)
+            definitions = offer.definitions(tool_names)
+            prompt = offer.prompt(_prompt_messages(working, base_len, sent_results))
             size = _prompt_size(prompt)
             if size > ceiling and _compact_sent_tool_results(sent_order, sent_results):
                 # Past the ceiling, fitting the context window outranks keeping the
                 # cached prefix intact — but only here, not on every iteration.
-                prompt = _prompt_messages(working, base_len, sent_results)
+                prompt = offer.prompt(_prompt_messages(working, base_len, sent_results))
                 size = _prompt_size(prompt)
                 logger.info("Turn {} compacted stale tool results to {} chars", turn_id, size)
             if recovery_notice:
@@ -1047,6 +1055,8 @@ class AgentLoop:
                     tool_result = f"Error: the tool '{tc.name}' is not available to this caller."
                 elif (refusal := failures.refused_repeat(tc.name, tc.arguments)) is not None:
                     tool_result = refusal
+                elif (answered := offer.intercept(tc.name, tc.arguments)) is not None:
+                    tool_result = answered
                 else:
                     if signature != last_signature:
                         last_signature = signature
