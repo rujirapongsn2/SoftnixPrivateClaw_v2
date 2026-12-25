@@ -267,24 +267,62 @@ do_restart_command() {
   esac
 }
 
-# Polls /api/ready for up to ~20s, then — critically — confirms the process
-# actually bound to the port is the one THIS restart just started, not a
+# How long a restart may take before it is reported as failed. The old process
+# alone gets 20s to finish running chats (AgentRuntime.drain), and the new one
+# starts slowly right after an update, so this has to be well above their sum.
+RESTART_WAIT_SECONDS=90
+
+# How many times the supervisor has started the app again by itself. Empty when
+# unknown, or with no supervisor.
+supervisor_restarts() {
+  case "$(mode)" in
+    systemd) systemctl show -p NRestarts "$SYSTEMD_UNIT" 2>/dev/null | cut -d= -f2 || true ;;
+    launchd-daemon) launchctl print "system/$LAUNCHD_LABEL" 2>/dev/null | awk '$1 == "runs" {print $3; exit}' || true ;;
+    launchd) launchctl print "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null | awk '$1 == "runs" {print $3; exit}' || true ;;
+  esac
+}
+
+# Has the app being waited for crashed? $1 is supervisor_restarts from when the
+# wait began. Two restarts, not one: a single early exit can be the old process
+# still letting go of the port.
+start_crashed() {
+  local before="$1" now
+  if [[ "$(mode)" == nohup ]]; then
+    [[ -f "$PIDFILE" ]] && ! kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+    return
+  fi
+  now="$(supervisor_restarts)"
+  [[ "$before" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] && (( now - before >= 2 ))
+}
+
+# Polls /api/ready for up to RESTART_WAIT_SECONDS, then — critically — confirms
+# the process actually bound to the port is the one THIS restart just started, not a
 # stale process left over from before it. Without this second check, a stale
 # process still answering /api/ready would make this (and cmd_update) report
 # success while the old build keeps serving all real traffic.
 verify_restart() {
-  local tries=20 ready=false
-  while (( tries > 0 )); do
-    if curl -fsS "http://127.0.0.1:$(port)/api/ready" >/dev/null 2>&1; then
+  local started=$SECONDS ready=false notice=false restarts
+  restarts="$(supervisor_restarts)"
+  while true; do
+    if curl -fsS --max-time 3 "http://127.0.0.1:$(port)/api/ready" >/dev/null 2>&1; then
       ready=true
       break
     fi
+    if start_crashed "$restarts"; then
+      echo "  ERROR: the app stopped while starting. See why with 'claw logs'."
+      return 1
+    fi
+    (( SECONDS - started < RESTART_WAIT_SECONDS )) || break
+    if ! $notice && (( SECONDS - started >= 5 )); then
+      echo "  waiting for the app to start (up to ${RESTART_WAIT_SECONDS}s) ..."
+      notice=true
+    fi
     sleep 1
-    tries=$((tries - 1))
   done
 
   if ! $ready; then
-    echo "  /api/ready: not responding after restart"
+    echo "  /api/ready: no answer ${RESTART_WAIT_SECONDS}s after the restart"
+    echo "  It may still be starting: check 'claw status' first, and 'claw logs' for errors."
     return 1
   fi
 
@@ -377,7 +415,7 @@ cmd_restart() {
     fi
   fi
 
-  echo "  Finish it by running this yourself, then re-check with 'claw status':"
+  echo "  If it is still not running, restart it yourself, then re-check with 'claw status':"
   echo "    $(manual_restart_hint)"
   return 1
 }
@@ -561,8 +599,7 @@ cmd_update() {
     echo "==> update complete — backend is running the new build"
   else
     echo "==> update INCOMPLETE — code/web/migrations are updated, but the"
-    echo "    backend restart above did not succeed and/or verify. The old"
-    echo "    build is still serving requests until you resolve this."
+    echo "    new build could not be confirmed as running. See the messages above."
     exit 1
   fi
 }

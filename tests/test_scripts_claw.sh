@@ -171,6 +171,84 @@ else
 fi
 rm -f /tmp/verify_out
 
+# --- 3. verify_restart: waiting for a slow start ----------------------------
+# A fake clock: every `sleep 1` advances SECONDS, so no real time passes.
+
+mode() { echo launchd; }
+MOCK_OWNER_PID=666666
+sleep() { SECONDS=$((SECONDS + $1)); }
+curl() { (( SECONDS >= READY_AT )); }
+
+# 3a. 20s of finishing running chats plus a slow first start is not a failure.
+SECONDS=0 READY_AT=45
+if verify_restart >/tmp/verify_out 2>&1; then
+  ok "verify_restart waits for an app that needs 45s to restart"
+else
+  fail "verify_restart gave up on a slow start: $(cat /tmp/verify_out)"
+fi
+
+# 3b. An app that never answers is still reported, in bounded time.
+SECONDS=0 READY_AT=999999
+if verify_restart >/tmp/verify_out 2>&1; then
+  fail "verify_restart reported success for an app that never answered"
+elif (( SECONDS <= RESTART_WAIT_SECONDS + 2 )) && grep -q "claw status" /tmp/verify_out; then
+  ok "verify_restart gives up after ${RESTART_WAIT_SECONDS}s and says what to check"
+else
+  fail "verify_restart (never ready), ${SECONDS}s: $(cat /tmp/verify_out)"
+fi
+
+# 3c. nohup: the new process is already dead, so there is nothing to wait for.
+mode() { echo nohup; }
+PIDFILE="$(mktemp)"
+true & DEAD_PID=$!
+wait "$DEAD_PID"
+echo "$DEAD_PID" > "$PIDFILE"
+SECONDS=0
+if verify_restart >/tmp/verify_out 2>&1; then
+  fail "verify_restart (nohup, dead process) incorrectly returned success"
+elif (( SECONDS <= 2 )) && grep -q "stopped while starting" /tmp/verify_out; then
+  ok "verify_restart (nohup) stops waiting for a dead process"
+else
+  fail "verify_restart (nohup, dead process), ${SECONDS}s: $(cat /tmp/verify_out)"
+fi
+
+# 3d. nohup: alive but slow is still waited for.
+echo "$$" > "$PIDFILE"
+MOCK_OWNER_PID=$$
+SECONDS=0 READY_AT=45
+if verify_restart >/tmp/verify_out 2>&1; then
+  ok "verify_restart (nohup) waits for a live process"
+else
+  fail "verify_restart (nohup, live and slow) gave up: $(cat /tmp/verify_out)"
+fi
+rm -f "$PIDFILE"
+
+# 3e. systemd and launchd: a crash loop, seen through their real output format.
+systemctl() { echo "NRestarts=$((7 + SECONDS / CRASH_EVERY))"; }
+launchctl() { printf '\tstate = running\n\truns = %s\n\tpid = 1\n' "$((1 + SECONDS / CRASH_EVERY))"; }
+systemd_is_active() { return 0; }
+systemd_main_pid() { echo "$MOCK_OWNER_PID"; }
+for supervisor in systemd launchd launchd-daemon; do
+  eval "mode() { echo $supervisor; }"
+  SECONDS=0 READY_AT=999999 CRASH_EVERY=10
+  if verify_restart >/tmp/verify_out 2>&1; then
+    fail "verify_restart ($supervisor, crash loop) incorrectly returned success"
+  elif (( SECONDS <= 25 )) && grep -q "stopped while starting" /tmp/verify_out; then
+    ok "verify_restart ($supervisor) stops waiting on a crash loop"
+  else
+    fail "verify_restart ($supervisor, crash loop), ${SECONDS}s: $(cat /tmp/verify_out)"
+  fi
+  # One early exit that then recovers is not a crash loop.
+  SECONDS=0 READY_AT=45 CRASH_EVERY=30
+  if verify_restart >/tmp/verify_out 2>&1; then
+    ok "verify_restart ($supervisor) tolerates a single early exit"
+  else
+    fail "verify_restart ($supervisor, one early exit) gave up: $(cat /tmp/verify_out)"
+  fi
+done
+rm -f /tmp/verify_out
+unset -f sleep systemctl launchctl
+
 echo ""
 echo "== $pass_count passed, $fail_count failed =="
 [[ "$fail_count" -eq 0 ]]
