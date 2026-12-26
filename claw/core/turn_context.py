@@ -65,3 +65,7 @@ class TurnTimings:
 
     def as_metrics(self) -> dict[str, int]:
         return asdict(self)
+
+# How many of the turn's calls were running when this one started, itself
+# included. A server that answers one call at a time keeps it waiting that long.
+overlapping_calls: contextvars.ContextVar[int] = contextvars.ContextVar("overlapping_calls", default=1)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 TAVILY_API_BASE_DEFAULT = "https://api.tavily.com"
 TAVILY_USER_AGENT = "nanobot-tavily-connector/1.0"
@@ -156,8 +158,16 @@ mcp = FastMCP(
 )
 
 
-@mcp.tool(description="Search the internet with Tavily and return ranked results, optional answer text, URLs, snippets, and metadata.")
-def search(
+# Declared read-only so the chat may run several at once. The client blocks, so
+# each call gets a thread; otherwise they would queue here anyway.
+_READ_ONLY = ToolAnnotations(readOnlyHint=True)
+
+
+@mcp.tool(
+    description="Search the internet with Tavily and return ranked results, optional answer text, URLs, snippets, and metadata.",
+    annotations=_READ_ONLY,
+)
+async def search(
     query: str,
     search_depth: str = "basic",
     topic: str = "general",
@@ -171,7 +181,8 @@ def search(
     days: int | None = None,
     time_range: str | None = None,
 ) -> dict[str, Any]:
-    return _client_from_env().search(
+    return await asyncio.to_thread(
+        _client_from_env().search,
         query=query,
         search_depth=search_depth,
         topic=topic,
@@ -187,8 +198,11 @@ def search(
     )
 
 
-@mcp.tool(description="Extract clean page content from one URL or a list of URLs using Tavily Extract.")
-def extract(
+@mcp.tool(
+    description="Extract clean page content from one URL or a list of URLs using Tavily Extract.",
+    annotations=_READ_ONLY,
+)
+async def extract(
     urls: str | list[str],
     extract_depth: str = "basic",
     format: str = "markdown",
@@ -199,7 +213,8 @@ def extract(
     query: str | None = None,
     chunks_per_source: int | None = None,
 ) -> dict[str, Any]:
-    return _client_from_env().extract(
+    return await asyncio.to_thread(
+        _client_from_env().extract,
         urls=urls,
         extract_depth=extract_depth,
         format=format,

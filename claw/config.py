@@ -26,9 +26,9 @@ class LLMSettings(BaseModel):
     model_output_limits: dict[str, PositiveInt] = Field(default_factory=dict)
     temperature: float = 0.1
     max_iterations: int = 60
-    # How many read-only tool calls (web fetch, file and knowledge reads, and web
-    # search when it has an API key) of one model response may run at once.
-    # 1 runs every call in turn.
+    # How many read-only tool calls (web fetch, file and knowledge reads, connector
+    # tools declared read-only, and web search when it has an API key) of one model
+    # response may run at once. 1 runs every call in turn.
     max_parallel_reads: int = Field(default=3, ge=1, le=8)
     # Wall-clock budget for one turn, checked between steps (0 disables it).
     # The step limit alone doesn't bound how long a user waits: a model stuck

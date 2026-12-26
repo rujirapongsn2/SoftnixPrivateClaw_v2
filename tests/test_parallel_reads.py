@@ -1,9 +1,12 @@
 """Neighbouring reads of one response overlap; everything else keeps its order."""
 
 import asyncio
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
+from mcp.types import ToolAnnotations
 
 from claw.core.loop import AgentLoop
 from claw.jobs.provider import ForegroundAccounting, foreground_accounting
@@ -126,6 +129,101 @@ async def test_reads_beside_a_connector_tool_that_is_not_loaded_yet():
     assert read.peak == 2 and "start x" not in log
 
 
+class _Session:
+    def __init__(self):
+        self.running = self.peak = 0
+        self.asked = []
+        self.timeouts = []
+
+    async def call_tool(self, _name, kwargs, read_timeout_seconds):
+        self.asked.append(kwargs["q"])
+        self.timeouts.append(read_timeout_seconds.total_seconds())
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        await asyncio.sleep(0.02)
+        self.running -= 1
+        return SimpleNamespace(content=[SimpleNamespace(text=f"found {kwargs['q']}")], isError=False)
+
+
+async def _ask_connector(annotations, *before, **kwargs):
+    from claw.core.connectors import McpToolProxy
+
+    session = _Session()
+    loop, _, _ = _loop(_calls(*before, *(("mcp_demo_search", q) for q in "abc")), **kwargs)
+    loop.tools.register(
+        McpToolProxy(session, "demo", "search", "", _Tool.parameters, annotations=annotations)
+    )
+    return session, [c for _, c in _results(await _run(loop))]
+
+
+@pytest.mark.parametrize(
+    ("annotations", "peak"),
+    [
+        (ToolAnnotations(readOnlyHint=True), 3),
+        (ToolAnnotations(idempotentHint=True), 1),
+        (ToolAnnotations(readOnlyHint=False), 1),
+        (None, 1),
+    ],
+)
+async def test_connector_tools_overlap_only_when_declared_read_only(annotations, peak):
+    session, contents = await _ask_connector(annotations)
+    assert session.peak == peak
+    # A server that answers one at a time must not time out the calls it queues.
+    assert session.timeouts == [60 * n for n in range(1, peak + 1)] + [60] * (3 - peak)
+    assert contents == ["found a", "found b", "found c"]
+
+
+def test_a_connection_shared_by_all_users_is_not_given_batches():
+    from claw.core.connectors import McpToolProxy
+
+    hint = ToolAnnotations(readOnlyHint=True)
+    assert not McpToolProxy(None, "demo", "search", "", {}, annotations=hint, session_ref=lambda: None).parallel_safe
+
+
+async def test_connector_calls_take_turns_in_a_durable_job():
+    from claw.core.connectors import McpToolProxy
+    from claw.jobs.provider import current_execution
+
+    proxy = McpToolProxy(None, "demo", "search", "", {}, annotations=ToolAnnotations(readOnlyHint=True))
+    assert proxy.parallel_safe
+    token = current_execution.set(SimpleNamespace())
+    try:
+        assert not proxy.parallel_safe
+    finally:
+        current_execution.reset(token)
+
+
+async def test_a_read_only_connector_tool_is_not_started_before_it_is_loaded():
+    # Waiting for the read in front is what would give the others time to start.
+    session, contents = await _ask_connector(
+        ToolAnnotations(readOnlyHint=True), ("read", "r"), max_connector_tool_chars=1
+    )
+    assert session.asked == []
+    assert contents[0] == "result r" and all("was not run" in c for c in contents[1:])
+
+
+@pytest.mark.parametrize("package", ["claw", "sbot"])
+async def test_the_search_connector_serves_calls_at_the_same_time(package, monkeypatch):
+    import importlib
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    server = importlib.import_module(f"{package}.integrations.tavily_mcp_server")
+    together = threading.Barrier(3, timeout=5)
+
+    def search(_self, query, **_):
+        together.wait()  # raises unless three calls are here at once
+        return {"query": query}
+
+    monkeypatch.setattr(server.TavilyClient, "search", search)
+    async with create_connected_server_and_client_session(server.mcp._mcp_server) as session:
+        hints = {t.name: t.annotations and t.annotations.readOnlyHint for t in (await session.list_tools()).tools}
+        assert hints["search"] and hints["extract"]
+        results = await asyncio.gather(*(session.call_tool("search", {"query": q}) for q in "abc"))
+    assert [r.isError for r in results] == [False] * 3
+    assert [q in r.content[0].text for q, r in zip("abc", results)] == [True] * 3
+
+
 async def test_an_identical_read_waits_its_turn():
     loop, read, _ = _loop(_calls(("read", "a"), ("read", "a")))
     await _run(loop)
@@ -238,7 +336,7 @@ def test_only_plain_reads_are_marked_parallel_safe():
         return {cls}.union(*(subclasses(c) for c in cls.__subclasses__()))
 
     marked = {
-        c.name for c in subclasses(Tool) if c.__module__.startswith("claw.") and getattr(c, "parallel_safe", False)
+        c.name for c in subclasses(Tool) if c.__module__.startswith("claw.") and getattr(c, "parallel_safe", False) is True
     }
     assert marked == {"web_fetch", "read_file", "list_dir", "search_knowledge"}
     assert not marked & UNSAFE_TOOLS
