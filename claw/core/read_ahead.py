@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from claw.core.tool_errors import Category, SideEffect, is_control_flow, tool_failure
+from claw.core.turn_context import overlapping_calls
 from claw.jobs.research import deferred_sources, record_source
 from claw.providers.base import ToolCall
 from claw.tools.registry import ToolRegistry
@@ -39,6 +40,7 @@ class ReadAhead:
         self._tools = tools
         self._limit = limit
         self._slots = asyncio.Semaphore(max(1, limit))
+        self._running = 0
         self._started: dict[str, _Started] = {}
 
     async def __aenter__(self) -> "ReadAhead":
@@ -94,7 +96,12 @@ class ReadAhead:
     async def _run(self, name: str, args: dict[str, Any], deadline: float | None, sources: list) -> str:
         deferred_sources.set(sources)
         async with self._slots:
-            return await self._tools.execute(name, args, deadline=deadline)
+            self._running += 1
+            overlapping_calls.set(self._running)
+            try:
+                return await self._tools.execute(name, args, deadline=deadline)
+            finally:
+                self._running -= 1
 
     def guarded(self, call_id: str) -> tuple[dict[str, Any], str | None]:
         """The guardrail's verdict, so it is asked (and audited) once per call."""

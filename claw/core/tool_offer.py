@@ -99,11 +99,15 @@ class ToolOffer:
             content = f"{content}\n\n{catalog}"
         return [{**messages[0], "content": content}, *messages[1:]]
 
-    def intercept(self, name: str, arguments: Any) -> str | None:
-        """The result of a call this class answers itself, or None to run it."""
+    def must_load(self, name: str) -> bool:
+        """Whether the model named a tool whose definition it was not sent."""
         # Judged by what the model was sent, not by what is loaded by now: in one
         # response it can load a tool and call it, or call it twice.
-        if name != LOAD_TOOL and (name in self._sent or name not in self._listed_names()):
+        return name not in self._sent and name in self._listed_names()
+
+    def intercept(self, name: str, arguments: Any) -> str | None:
+        """The result of a call this class answers itself, or None to run it."""
+        if name != LOAD_TOOL and not self.must_load(name):
             return None
         request = f"{name} {json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)}"
         self._requests[request] = self._requests.get(request, 0) + 1

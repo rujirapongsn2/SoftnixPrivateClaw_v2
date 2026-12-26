@@ -1025,6 +1025,7 @@ class AgentLoop:
                     resume_pending_call is None
                     and (allowed_tools is None or call.name in allowed_tools)
                     and call.name not in UNSAFE_TOOLS
+                    and not offer.must_load(call.name)
                     and _call_signature(call.name, call.arguments) != last_signature
                     and call_identity(call.name, call.arguments) not in successful_tool_results
                     and failures.refused_repeat(call.name, call.arguments) is None

@@ -37,6 +37,7 @@ from pydantic_core import PydanticSerializationError
 
 from claw.core.mcp_session import SessionHost
 from claw.core.tool_errors import Category, SideEffect, is_control_flow, tool_failure
+from claw.core.turn_context import overlapping_calls
 from claw.db.stores import ConnectorStore
 from claw.auth.mcp_oauth import McpAuthorizationNeeded, McpOAuth, McpReauthorizationRequired
 from claw.auth.mcp_oauth_discovery import REAUTH_MARKER
@@ -532,12 +533,26 @@ class McpToolProxy(Tool):
         self._on_auth_error = on_auth_error
         self._on_catalog_error = on_catalog_error
         self.idempotent = repeat_safe(annotations)
+        self._read_only = getattr(annotations, "readOnlyHint", None) is True
         self._remote_name = tool_name
         self._connector_name = self.connector = connector
         self._tool_call_timeout_seconds = tool_call_timeout_seconds
         self.name = f"mcp_{connector}_{tool_name}"
         self.description = f"[{connector}] {_clip(description or tool_name, _MAX_TOOL_DESCRIPTION_CHARS)}"
         self.parameters = _slim_schema(schema) if schema else {"type": "object", "properties": {}}
+
+    @property
+    def parallel_safe(self) -> bool:
+        """Reads may overlap when the connector's server declares them read-only.
+
+        Not in a durable job: a connector failure there rewrites the job's one
+        pending call and hands the job over, so calls must take turns. Not on a
+        connection shared by all users either, where one user's batch could
+        keep another user's call waiting past its timeout.
+        """
+        from claw.jobs.provider import current_execution
+
+        return self._read_only and self._session_ref is None and current_execution.get() is None
 
     def on_validation_error(self) -> None:
         if self._on_catalog_error is not None:
@@ -583,11 +598,12 @@ async def call_mcp_tool(
             side_effect=SideEffect.NONE,
             retryable=True,
         )
+    timeout_seconds = proxy._tool_call_timeout_seconds * overlapping_calls.get()
     try:
         result = await session.call_tool(
             proxy._remote_name,
             kwargs,
-            read_timeout_seconds=timedelta(seconds=proxy._tool_call_timeout_seconds),
+            read_timeout_seconds=timedelta(seconds=timeout_seconds),
         )
     except McpError as exc:
         if _catalog_error(str(exc), exc.error.code) and proxy._on_catalog_error is not None:
@@ -599,7 +615,7 @@ async def call_mcp_tool(
             return tool_failure(
                 proxy.name,
                 Category.OUTCOME_UNKNOWN,
-                f"No response within {proxy._tool_call_timeout_seconds}s.",
+                f"No response within {timeout_seconds}s.",
                 side_effect=SideEffect.UNKNOWN,
                 retryable=proxy.idempotent,
                 exc=exc,
