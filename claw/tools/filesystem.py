@@ -29,6 +29,7 @@ class _WorkspaceTool(Tool):
 
 class ReadFileTool(_WorkspaceTool):
     name = "read_file"
+    parallel_safe = True
     description = "Read a text file from the workspace."
     parameters = {
         "type": "object",
@@ -94,6 +95,7 @@ class EditFileTool(_WorkspaceTool):
 
 class ListDirTool(_WorkspaceTool):
     name = "list_dir"
+    parallel_safe = True
     description = "List files and directories at a workspace path."
     parameters = {
         "type": "object",

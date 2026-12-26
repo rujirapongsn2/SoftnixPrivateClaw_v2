@@ -50,6 +50,7 @@ def _unwrap_ddg_url(url: str) -> str:
 
 class WebFetchTool(Tool):
     name = "web_fetch"
+    parallel_safe = True
     description = "Fetch a public web URL and return its readable text content."
     parameters = {
         "type": "object",
@@ -91,6 +92,9 @@ class WebSearchTool(Tool):
 
     def __init__(self, brave_api_key: str = ""):
         self.brave_api_key = brave_api_key
+        # The keyless endpoint answers bursts with 202 and no results, so without
+        # a key searches keep running one at a time.
+        self.parallel_safe = bool(brave_api_key)
 
     async def execute(self, query: str, count: int = 5, **_: Any) -> str:
         count = max(1, min(count, 10))

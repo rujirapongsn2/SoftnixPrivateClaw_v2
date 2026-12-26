@@ -25,6 +25,9 @@ class Tool(ABC):
     idempotent: bool = False
     # The connector this tool belongs to; empty for built-in tools.
     connector: str = ""
+    # True only for a read that may overlap with other reads: it changes nothing,
+    # and does not depend on the order it runs in. See claw/core/read_ahead.py.
+    parallel_safe: bool = False
 
     @abstractmethod
     async def execute(self, **kwargs: Any) -> str:
